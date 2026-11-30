@@ -38,3 +38,13 @@ smart_buildings/test_buildings/
 smart_buildings/test_scenarios/
 **/holdout*/
 **/test_set*/
+
+# Training data and model checkpoints are stored outside the repository.
+/data/*
+!/data/.gitkeep
+/checkpoints/*
+!/checkpoints/.gitkeep
+*.npz
+*.pt
+!/artifacts/results/
+!/artifacts/results/.gitkeep
