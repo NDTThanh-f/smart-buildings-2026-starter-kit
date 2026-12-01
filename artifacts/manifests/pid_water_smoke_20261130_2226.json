@@ -1,0 +1,44 @@
+{
+  "run_id": "pid_water_smoke_20261130_2226",
+  "timestamp_utc": "2026-11-30T15:32:45.807565+00:00",
+  "owner": "TV1",
+  "task": "pid_water_sub1_local_smoke",
+  "git_commit_hash": "1c01718-dirty",
+  "seed": 0,
+  "split": "smoke_test",
+  "audit_overlap_count": 1,
+  "building_ids": [
+    "building_train_1"
+  ],
+  "scenario_ids": [
+    "building_train_1/fairbanks_1"
+  ],
+  "total_episodes": 1,
+  "total_steps": 288,
+  "feature_schema_version": "v1_kelvin_zscore_map",
+  "teacher_version": "none",
+  "model_version": "none",
+  "resume_from": null,
+  "compute": {
+    "quota_cycle": "cycle_1_d1_d5",
+    "accelerator": "CPU",
+    "gpu_name": "None",
+    "active_gpu_count": 0,
+    "max_cuda_mem_mb": 0.0,
+    "wall_time_minutes": 0.722,
+    "estimated_gpu_hours": 0.0
+  },
+  "metrics": {
+    "total_reward": -0.014595494139939547,
+    "avg_reward": -5.0678799097012314e-05,
+    "seconds_per_step": 0.09204647441705067
+  },
+  "config": {
+    "owner": "TV1",
+    "task": "pid_water_sub1_local_smoke",
+    "seed": 0,
+    "split": "smoke_test",
+    "quota_cycle": "cycle_1_d1_d5",
+    "device": "cpu"
+  }
+}
