@@ -1,4 +1,640 @@
-"""Run evaluation and export benchmark results.
+#!/usr/bin/env python3
+"""Parallel CPU benchmark runner, shard merger, and leaderboard cross-check (TV2).
 
-TODO: Call the Starter Kit evaluator and leaderboard scorer, then export metrics.
+Implements the Stage 1 automation pipeline in PLAN.md:
+- Locks fixed 6-scenario proxy set (``proxy_6``) covering all 6 validation
+  buildings and all 5 weather stations.
+- Runs scenarios in parallel (default 4 workers/session, fallback 2 workers)
+  without modifying ``smart_buildings/evaluate.py``.
+- Supports 15+15 (or N-way) session sharding via ``--shard-index`` /
+  ``--total-shards`` sharing a single ``--run-id``.
+- Writes worker shards to ``data/shard_<run_id>_<worker_id>.csv``, upserts by
+  ``(run_id, policy_id, split_type, scenario_id)`` into
+  ``artifacts/results/per_scenario_results.csv``, computes mean/median/worst,
+  cross-checks ``score_leaderboard.py``, and records ``artifacts/manifests/<run_id>.json``.
 """
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.utils.manifest import RunTimer, VAL_BUILDING_IDS, save_manifest
+
+# Fixed 6-scenario Proxy set covering all 6 validation buildings and all 5 weather stations.
+PROXY_6_SCENARIOS: tuple[tuple[str, str], ...] = (
+    ("building_train_1", "fairbanks_1"),
+    ("building_train_2", "phoenix_6"),
+    ("building_train_4", "denver_2"),
+    ("building_train_5", "singapore_4"),
+    ("building_train_7", "atlanta_8"),
+    ("building_train_8", "phoenix_4"),
+)
+
+SMOKE_DEFAULT_SCENARIOS: tuple[tuple[str, str], ...] = (
+    ("building_train_1", "fairbanks_1"),
+    ("building_train_8", "phoenix_4"),
+)
+
+DEFAULT_SCENARIOS_DIR = Path("smart_buildings/training_scenarios")
+DEFAULT_BASELINE_RETURNS = Path("baseline_returns.json")
+DEFAULT_RESULTS_CSV = Path("artifacts/results/per_scenario_results.csv")
+DEFAULT_SHARDS_DIR = Path("data")
+DEFAULT_EVAL_TREES_DIR = Path("data/eval_trees")
+DEFAULT_MANIFEST_DIR = Path("artifacts/manifests")
+
+RESULTS_COLUMNS = [
+    "run_id",
+    "policy_id",
+    "split_type",
+    "scenario_id",
+    "building_id",
+    "weather",
+    "total_steps",
+    "total_reward",
+    "mean_reward",
+    "abs_mean_reward",
+    "productivity_regret",
+    "energy_cost",
+    "carbon_emission",
+    "inference_ms_per_step",
+    "wall_time_sec",
+    "nan_count",
+]
+
+
+def _resolve_policy_class(policy_id: str) -> type[Any]:
+    """Lazily resolve policy class by key without mutating smart_buildings/evaluate.py."""
+    from smart_buildings.evaluate import POLICY_MAP
+
+    if policy_id in POLICY_MAP:
+        return POLICY_MAP[policy_id]
+
+    if policy_id == "v28_base":
+        from src.policies.v28_base import ApexZeroRegretV28
+
+        return ApexZeroRegretV28
+    if policy_id == "v28_reactive":
+        from src.policies.multi_teacher_oracle import V28Reactive
+
+        return V28Reactive
+    if policy_id == "v28_lookahead":
+        from src.policies.multi_teacher_oracle import V28Lookahead
+
+        return V28Lookahead
+    if policy_id == "multi_teacher_oracle":
+        from src.policies.multi_teacher_oracle import MultiTeacherOracle
+
+        return MultiTeacherOracle
+
+    available = sorted(
+        set(POLICY_MAP.keys())
+        | {"v28_base", "v28_reactive", "v28_lookahead", "multi_teacher_oracle"}
+    )
+    raise ValueError(f"Unknown policy_id '{policy_id}'. Available: {available}")
+
+
+def resolve_scenarios(
+    split_type: str,
+    scenarios_dir: Path = DEFAULT_SCENARIOS_DIR,
+    scenarios_override: list[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Return ordered list of (building_id, weather) pairs for the requested split."""
+    if scenarios_override:
+        pairs: list[tuple[str, str]] = []
+        for item in scenarios_override:
+            if "/" not in item:
+                raise ValueError(f"Scenario must be 'building/weather', got '{item}'")
+            b, w = item.split("/", 1)
+            pairs.append((b, w))
+        return pairs
+
+    if split_type == "smoke":
+        return list(SMOKE_DEFAULT_SCENARIOS)
+    if split_type == "proxy_6":
+        return list(PROXY_6_SCENARIOS)
+    if split_type == "full_30":
+        from smart_buildings.evaluate import discover_config_dirs
+
+        dirs = discover_config_dirs(scenarios_dir)
+        pairs = [(d.parent.name, d.name) for d in dirs]
+        val_pairs = [(b, w) for (b, w) in pairs if b in VAL_BUILDING_IDS]
+        if len(val_pairs) != 30:
+            raise RuntimeError(
+                f"Expected 30 validation scenarios in {scenarios_dir}, found {len(val_pairs)}"
+            )
+        return sorted(val_pairs)
+    if split_type == "custom":
+        from smart_buildings.evaluate import discover_config_dirs
+
+        dirs = discover_config_dirs(scenarios_dir)
+        return sorted((d.parent.name, d.name) for d in dirs)
+
+    raise ValueError(
+        f"Unsupported split_type='{split_type}'. Expected one of: smoke, proxy_6, full_30, custom"
+    )
+
+
+def select_shard(
+    items: list[tuple[str, str]],
+    shard_index: int = 0,
+    total_shards: int = 1,
+) -> list[tuple[str, str]]:
+    """Deterministically slice scenario list for multi-session splitting (e.g. 15+15)."""
+    if total_shards <= 0:
+        raise ValueError(f"total_shards must be >= 1, got {total_shards}")
+    if shard_index < 0 or shard_index >= total_shards:
+        raise ValueError(
+            f"shard_index must be in [0, {total_shards - 1}], got {shard_index}"
+        )
+    return [item for idx, item in enumerate(items) if idx % total_shards == shard_index]
+
+
+def _get_peak_ram_mb() -> float:
+    try:
+        import psutil
+
+        return round(psutil.Process(os.getpid()).memory_info().rss / (1024**2), 2)
+    except Exception:
+        return 0.0
+
+
+def evaluate_single_scenario(task: dict[str, Any]) -> dict[str, Any]:
+    """Worker entry point: evaluate one (policy_id, building, weather) scenario."""
+    os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
+
+    from smart_buildings.evaluate import (
+        create_building_meta_data,
+        get_policy_action,
+        initialize_policy,
+        load_hybrid_environment,
+        validate_action,
+    )
+    from smart_buildings.smart_control.utils.scenario_generator import SimulationTracker
+
+    run_id = str(task["run_id"])
+    policy_id = str(task["policy_id"])
+    split_type = str(task["split_type"])
+    building_id = str(task["building_id"])
+    weather = str(task["weather"])
+    scenarios_dir = Path(task["scenarios_dir"])
+    num_steps = int(task["num_steps"])
+    eval_tree_dir = Path(task["eval_tree_dir"])
+
+    scenario_id = f"{building_id}/{weather}"
+    input_dir = scenarios_dir / building_id / weather
+    gin_config_path = input_dir / "config.gin"
+    if not gin_config_path.exists():
+        raise FileNotFoundError(f"Missing scenario config.gin: {gin_config_path}")
+
+    t_start = time.perf_counter()
+    env = load_hybrid_environment(gin_config_path)
+    tracker = SimulationTracker(env, vmin=280, vmax=310, capture_snapshots=False)
+    env.metrics_path = None
+    env._occupancy_normalization_constant = 125.0
+
+    building_meta_data = create_building_meta_data(env, input_dir)
+    action_spec = env.action_spec()
+    policy_cls = _resolve_policy_class(policy_id)
+    policy = initialize_policy(policy_cls, building_meta_data, action_spec)
+
+    tracker.reset()
+    obs = tracker.last_obs
+    nan_count = 0
+    infer_times: list[float] = []
+
+    for _ in range(num_steps):
+        t0 = time.perf_counter()
+        raw_action = get_policy_action(policy, obs)
+        infer_times.append(time.perf_counter() - t0)
+
+        action = validate_action(raw_action, action_spec)
+        if not np.all(np.isfinite(action["continuous_action"])) or not np.all(
+            np.isfinite(action["discrete_action"])
+        ):
+            nan_count += 1
+            raise ValueError(
+                f"Non-finite action detected for {policy_id} on {scenario_id}"
+            )
+
+        action["continuous_action"] = np.clip(
+            action["continuous_action"], -1.0, 1.0
+        ).astype(np.float32)
+        action["discrete_action"] = np.clip(action["discrete_action"], 0, 1).astype(
+            np.int32
+        )
+
+        obs, reward, terminated, truncated, _ = tracker.step(action)
+        if not math.isfinite(float(reward)):
+            nan_count += 1
+        if terminated or truncated:
+            break
+
+    wall_sec = time.perf_counter() - t_start
+    rewards = [float(r) for r in tracker.rewards]
+    total_steps = len(rewards)
+    total_reward = float(sum(rewards))
+    mean_reward = total_reward / total_steps if total_steps > 0 else 0.0
+    abs_mean_reward = abs(mean_reward)
+    if not math.isfinite(total_reward) or not math.isfinite(abs_mean_reward):
+        nan_count += 1
+
+    rc = tracker.reward_components or []
+    prod_regret = float(sum(x.get("normalized_productivity_regret", 0.0) for x in rc))
+    energy_cost = float(sum(x.get("normalized_energy_cost", 0.0) for x in rc))
+    carbon_em = float(sum(x.get("normalized_carbon_emission", 0.0) for x in rc))
+    infer_ms = (
+        round((sum(infer_times) / len(infer_times)) * 1000.0, 4)
+        if infer_times
+        else 0.0
+    )
+
+    # Write compatible summary.json so score_leaderboard.py can cross-check 8640-step runs.
+    summary_dir = eval_tree_dir / building_id / weather / policy_id
+    summary_dir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "policy": policy_id,
+        "total_reward": total_reward,
+        "total_steps": total_steps,
+        "avg_reward": mean_reward,
+        "inference_ms_per_step": infer_ms,
+        "nan_count": nan_count,
+        "total_normalized_productivity_regret": prod_regret,
+        "total_normalized_energy_cost": energy_cost,
+        "total_normalized_carbon_emission": carbon_em,
+    }
+    with (summary_dir / "summary.json").open("w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    return {
+        "run_id": run_id,
+        "policy_id": policy_id,
+        "split_type": split_type,
+        "scenario_id": scenario_id,
+        "building_id": building_id,
+        "weather": weather,
+        "total_steps": total_steps,
+        "total_reward": total_reward,
+        "mean_reward": mean_reward,
+        "abs_mean_reward": abs_mean_reward,
+        "productivity_regret": prod_regret,
+        "energy_cost": energy_cost,
+        "carbon_emission": carbon_em,
+        "inference_ms_per_step": infer_ms,
+        "wall_time_sec": round(wall_sec, 3),
+        "nan_count": nan_count,
+        "peak_ram_mb": _get_peak_ram_mb(),
+    }
+
+
+def run_tasks_parallel(
+    tasks: list[dict[str, Any]],
+    workers: int = 4,
+    fallback_workers: int = 2,
+) -> list[dict[str, Any]]:
+    """Run evaluation tasks with ProcessPoolExecutor, falling back gracefully on pool errors."""
+    if not tasks:
+        return []
+    workers = max(1, min(workers, len(tasks)))
+    if workers == 1:
+        return [evaluate_single_scenario(t) for t in tasks]
+
+    def _run_pool(max_workers: int) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(evaluate_single_scenario, t): t for t in tasks}
+            for fut in concurrent.futures.as_completed(futures):
+                t = futures[fut]
+                res = fut.result()
+                print(
+                    f"  [done] {res['policy_id']} | {res['scenario_id']} | "
+                    f"steps={res['total_steps']} | score={res['abs_mean_reward']:.5f} | "
+                    f"infer={res['inference_ms_per_step']:.3f}ms/step | "
+                    f"wall={res['wall_time_sec']:.1f}s"
+                )
+                rows.append(res)
+        return rows
+
+    try:
+        return _run_pool(workers)
+    except Exception as exc:
+        if fallback_workers < workers and fallback_workers >= 1:
+            print(
+                f"[Benchmark] Pool with {workers} workers failed ({exc}); "
+                f"retrying with fallback_workers={fallback_workers}..."
+            )
+            return _run_pool(fallback_workers)
+        raise
+
+
+def write_shard_csv(rows: list[dict[str, Any]], shard_path: Path) -> Path:
+    """Persist worker shard rows to data/shard_<run_id>_<worker_id>.csv."""
+    shard_path.parent.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame(rows)
+    for col in RESULTS_COLUMNS:
+        if col not in df.columns:
+            df[col] = np.nan
+    df = df[RESULTS_COLUMNS]
+    df.to_csv(shard_path, index=False)
+    return shard_path
+
+
+def upsert_per_scenario_results(
+    shard_paths: list[Path],
+    results_csv: Path = DEFAULT_RESULTS_CSV,
+) -> pd.DataFrame:
+    """Merge shard CSVs and upsert by (run_id, policy_id, split_type, scenario_id)."""
+    frames = [pd.read_csv(p) for p in shard_paths if p.exists() and p.stat().st_size > 0]
+    if not frames:
+        raise RuntimeError(f"No non-empty shard files found: {shard_paths}")
+
+    new_df = pd.concat(frames, ignore_index=True)
+    if results_csv.exists() and results_csv.stat().st_size > 0:
+        existing_df = pd.read_csv(results_csv)
+        combined = pd.concat([existing_df, new_df], ignore_index=True)
+    else:
+        results_csv.parent.mkdir(parents=True, exist_ok=True)
+        combined = new_df
+
+    key_cols = ["run_id", "policy_id", "split_type", "scenario_id"]
+    combined = combined.drop_duplicates(subset=key_cols, keep="last")
+    combined = combined.sort_values(key_cols).reset_index(drop=True)
+    combined = combined[RESULTS_COLUMNS]
+    combined.to_csv(results_csv, index=False)
+    return combined
+
+
+def summarize_and_verify(
+    df: pd.DataFrame,
+    run_id: str,
+    split_type: str,
+    baseline_returns_path: Path = DEFAULT_BASELINE_RETURNS,
+) -> dict[str, dict[str, Any]]:
+    """Compute mean/median/worst per policy for run_id and verify scenario uniqueness."""
+    sub = df[(df["run_id"] == run_id) & (df["split_type"] == split_type)].copy()
+    if sub.empty:
+        raise RuntimeError(f"No rows found for run_id={run_id}, split_type={split_type}")
+
+    expected_count = {"proxy_6": 6, "full_30": 30}.get(split_type)
+    base_data: dict[str, dict[str, float]] = {}
+    if baseline_returns_path.exists():
+        with baseline_returns_path.open("r", encoding="utf-8") as f:
+            base_data = json.load(f)
+
+    summary_by_policy: dict[str, dict[str, Any]] = {}
+    print(f"\n=== SUMMARY run_id={run_id} split={split_type} ===")
+    for policy_id, grp in sub.groupby("policy_id"):
+        unique_scenarios = grp["scenario_id"].nunique()
+        if expected_count is not None and unique_scenarios != expected_count:
+            print(
+                f"  [WARNING] {policy_id}: {unique_scenarios}/{expected_count} unique scenarios "
+                "(incomplete shard merge)"
+            )
+        scores = grp["abs_mean_reward"].to_numpy(dtype=float)
+        mean_s = float(np.mean(scores))
+        median_s = float(np.median(scores))
+        worst_s = float(np.max(scores))
+        nan_total = int(grp["nan_count"].sum())
+        avg_infer_ms = float(grp["inference_ms_per_step"].mean())
+
+        ref_scores: dict[str, float] = {}
+        if base_data:
+            scen_keys = [s for s in grp["scenario_id"] if s in base_data]
+            if scen_keys:
+                for b_name in ("pid_water", "pid", "fixed_setpoint", "bang_bang"):
+                    b_vals = [abs(base_data[k][b_name]) / 8640.0 for k in scen_keys if b_name in base_data[k]]
+                    if b_vals:
+                        ref_scores[b_name] = round(float(np.mean(b_vals)), 5)
+
+        summary_by_policy[str(policy_id)] = {
+            "unique_scenarios": int(unique_scenarios),
+            "mean": round(mean_s, 6),
+            "median": round(median_s, 6),
+            "worst": round(worst_s, 6),
+            "nan_count": nan_total,
+            "avg_inference_ms_per_step": round(avg_infer_ms, 4),
+            "reference_baselines": ref_scores,
+        }
+        print(
+            f"  {policy_id:22s} | n={unique_scenarios:2d} | "
+            f"mean={mean_s:.5f} | median={median_s:.5f} | worst={worst_s:.5f} | "
+            f"nan={nan_total} | infer={avg_infer_ms:.3f}ms"
+        )
+        if ref_scores:
+            ref_str = ", ".join(f"{k}={v:.5f}" for k, v in ref_scores.items())
+            print(f"    ref baselines (8640-step): {ref_str}")
+
+    return summary_by_policy
+
+
+def run_score_leaderboard_crosscheck(
+    eval_tree_dir: Path,
+    policy_id: str,
+    expect: int | None = None,
+) -> int:
+    """Invoke score_leaderboard.py on eval_tree_dir for an official metric cross-check."""
+    cmd = [
+        sys.executable,
+        str(PROJECT_ROOT / "score_leaderboard.py"),
+        str(eval_tree_dir),
+        "--policy",
+        policy_id,
+    ]
+    if expect is not None:
+        cmd.extend(["--expect", str(expect)])
+    proc = subprocess.run(cmd, check=False)
+    return int(proc.returncode)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Parallel CPU benchmark & shard merger for TV2.")
+    ap.add_argument("--run-id", required=True, help="Unique run_id across CSV/shards/manifest.")
+    ap.add_argument(
+        "--policies",
+        nargs="+",
+        default=["v28_reactive", "v28_lookahead"],
+        help="Policy IDs to evaluate.",
+    )
+    ap.add_argument(
+        "--split",
+        default="proxy_6",
+        choices=["smoke", "proxy_6", "full_30", "custom"],
+        help="Scenario split to evaluate.",
+    )
+    ap.add_argument(
+        "--scenarios",
+        nargs="*",
+        default=None,
+        help="Optional explicit list of 'building/weather' scenarios.",
+    )
+    ap.add_argument(
+        "--scenarios-dir",
+        type=Path,
+        default=DEFAULT_SCENARIOS_DIR,
+        help="Directory holding scenario config.gin files.",
+    )
+    ap.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Steps per episode (default: 288 for smoke, 8640 otherwise).",
+    )
+    ap.add_argument("--workers", type=int, default=4, help="Parallel worker processes (default: 4).")
+    ap.add_argument(
+        "--fallback-workers",
+        type=int,
+        default=2,
+        help="Fallback workers if pool fails (default: 2).",
+    )
+    ap.add_argument("--shard-index", type=int, default=0, help="Session shard index (0-based).")
+    ap.add_argument("--total-shards", type=int, default=1, help="Total session shards (e.g. 2 for 15+15).")
+    ap.add_argument("--worker-id", default=None, help="Shard label (default: s<shard_index>).")
+    ap.add_argument(
+        "--merge-only",
+        action="store_true",
+        help="Skip simulation and merge all existing shards for --run-id.",
+    )
+    ap.add_argument(
+        "--skip-merge",
+        action="store_true",
+        help="Only write this session's shard CSV without merging/manifest (used on secondary session).",
+    )
+    ap.add_argument("--owner", default="TV2", help="Owner tag for manifest.")
+    ap.add_argument("--seed", type=int, default=0, help="Seed recorded in manifest.")
+    ap.add_argument("--quota-cycle", default="cycle_1_d1_d5", help="Quota cycle tag.")
+    ap.add_argument("--overwrite-manifest", action="store_true", help="Overwrite manifest if exists.")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
+    args = build_arg_parser().parse_args(argv)
+    timer = RunTimer()
+
+    num_steps = args.steps if args.steps is not None else (288 if args.split == "smoke" else 8640)
+    worker_id = args.worker_id or f"s{args.shard_index}of{args.total_shards}"
+    shard_path = DEFAULT_SHARDS_DIR / f"shard_{args.run_id}_{worker_id}.csv"
+    eval_tree_dir = DEFAULT_EVAL_TREES_DIR / args.run_id
+
+    peak_ram_mb = 0.0
+    if not args.merge_only:
+        all_pairs = resolve_scenarios(
+            split_type=args.split,
+            scenarios_dir=args.scenarios_dir,
+            scenarios_override=args.scenarios,
+        )
+        shard_pairs = select_shard(
+            all_pairs, shard_index=args.shard_index, total_shards=args.total_shards
+        )
+        print(
+            f"[Benchmark] run_id={args.run_id} | split={args.split} | steps={num_steps} | "
+            f"policies={args.policies} | scenarios={len(shard_pairs)}/{len(all_pairs)} | "
+            f"workers={args.workers}"
+        )
+        tasks = [
+            {
+                "run_id": args.run_id,
+                "policy_id": p_id,
+                "split_type": args.split,
+                "building_id": b_id,
+                "weather": w_name,
+                "scenarios_dir": str(args.scenarios_dir),
+                "num_steps": num_steps,
+                "eval_tree_dir": str(eval_tree_dir),
+            }
+            for p_id in args.policies
+            for (b_id, w_name) in shard_pairs
+        ]
+        rows = run_tasks_parallel(
+            tasks, workers=args.workers, fallback_workers=args.fallback_workers
+        )
+        if rows:
+            peak_ram_mb = max(float(r.get("peak_ram_mb", 0.0)) for r in rows)
+        write_shard_csv(rows, shard_path)
+        print(f"[Benchmark] Wrote shard CSV: {shard_path} ({len(rows)} rows)")
+
+    if args.skip_merge:
+        return 0
+
+    shard_paths = sorted(DEFAULT_SHARDS_DIR.glob(f"shard_{args.run_id}_*.csv"))
+    merged_df = upsert_per_scenario_results(shard_paths, DEFAULT_RESULTS_CSV)
+    print(f"[Benchmark] Upserted shards into {DEFAULT_RESULTS_CSV}")
+
+    summary_by_policy = summarize_and_verify(
+        merged_df, run_id=args.run_id, split_type=args.split
+    )
+
+    if num_steps == 8640 and eval_tree_dir.exists():
+        expect = 6 if args.split == "proxy_6" else (30 if args.split == "full_30" else None)
+        for p_id in args.policies:
+            run_score_leaderboard_crosscheck(eval_tree_dir, p_id, expect=expect)
+
+    sub = merged_df[(merged_df["run_id"] == args.run_id) & (merged_df["split_type"] == args.split)]
+    building_ids = sorted(sub["building_id"].astype(str).unique().tolist())
+    scenario_ids = sorted(sub["scenario_id"].astype(str).unique().tolist())
+    manifest_split = (
+        "smoke_test"
+        if args.split == "smoke"
+        else ("val" if set(building_ids).issubset(VAL_BUILDING_IDS) else "train")
+    )
+
+    manifest_cfg = {
+        "owner": args.owner,
+        "task": f"benchmark_{args.split}",
+        "seed": args.seed,
+        "split": manifest_split,
+        "quota_cycle": args.quota_cycle,
+        "device": "cpu",
+        "teacher_version": ",".join(args.policies),
+        "model_version": "none",
+        "split_type": args.split,
+        "steps_per_episode": num_steps,
+        "workers": args.workers,
+    }
+    manifest_stats = {
+        "split": manifest_split,
+        "building_ids": building_ids,
+        "scenario_ids": scenario_ids,
+        "total_episodes": int(len(sub)),
+        "total_steps": int(sub["total_steps"].sum()),
+        "wall_time_minutes": timer.elapsed_minutes(),
+        "metrics": {
+            "summary_by_policy": summary_by_policy,
+            "runtime_profile": {
+                "cpu_count": os.cpu_count(),
+                "num_workers": args.workers,
+                "peak_ram_mb": peak_ram_mb,
+                "nan_count": int(sub["nan_count"].sum()),
+                "avg_inference_ms_per_step": round(
+                    float(sub["inference_ms_per_step"].mean()), 4
+                ),
+            },
+        },
+    }
+    save_manifest(
+        run_id=args.run_id,
+        config=manifest_cfg,
+        stats=manifest_stats,
+        out_dir=DEFAULT_MANIFEST_DIR,
+        overwrite=args.overwrite_manifest,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
