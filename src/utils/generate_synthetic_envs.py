@@ -5,7 +5,9 @@ Generates ``count`` (default: 60) synthetic training buildings from seeds >= 500
 with compact footprints ``width=(320, 420)``, ``height=(180, 260)`` per PLAN.md,
 skips any sliver-zone seeds (< 20 m^2), pairs buildings with recorded weather
 strips (default: 1 strip per building -> 60 scenarios = 518,400 steps), and
-enforces zero overlap with ``VAL_BUILDING_IDS``.
+enforces zero overlap with ``VAL_BUILDING_IDS``. Run this generator once, then
+share the resulting index and scenario tree with rollout sessions; output paths
+are seed-based and are not intended for concurrent generation.
 """
 
 from __future__ import annotations

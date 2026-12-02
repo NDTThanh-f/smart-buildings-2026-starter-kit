@@ -10,9 +10,13 @@ import pytest
 
 from scripts.run_benchmark import (
     PROXY_6_SCENARIOS,
+    build_shard_path,
     select_shard,
     upsert_per_scenario_results,
     write_shard_csv,
+)
+from scripts.run_benchmark import (
+    main as run_benchmark_main,
 )
 from src.policies.multi_teacher_oracle import (
     MultiTeacherOracle,
@@ -282,3 +286,86 @@ def test_proxy6_sharding_and_upsert(tmp_path: Path):
     df2 = upsert_per_scenario_results([s1_path], out_csv)
     assert len(df2) == 1
     assert float(df2.iloc[0]["total_reward"]) == pytest.approx(-90.0)
+
+
+def test_six_way_full30_sharding_and_unique_session_paths(tmp_path: Path):
+    scenarios = [(f"building_{i:02d}", f"weather_{i:02d}") for i in range(30)]
+    shards = [
+        select_shard(scenarios, shard_index=index, total_shards=6) for index in range(6)
+    ]
+
+    assert [len(shard) for shard in shards] == [5] * 6
+    flattened = [scenario for shard in shards for scenario in shard]
+    assert len(set(flattened)) == 30
+    assert set(flattened) == set(scenarios)
+
+    paths = {
+        build_shard_path(
+            "full30_run",
+            owner,
+            f"s{session_index}",
+            global_index,
+            6,
+            tmp_path,
+        )
+        for global_index, (owner, session_index) in enumerate(
+            [("TV1", 0), ("TV1", 1), ("TV1", 2), ("TV2", 0), ("TV2", 1), ("TV2", 2)]
+        )
+    }
+    assert len(paths) == 6
+    assert all(path.name.startswith("shard_full30_run_") for path in paths)
+
+
+def test_incomplete_full30_merge_fails_before_upsert(tmp_path: Path, monkeypatch):
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    incomplete_rows = [
+        {
+            "run_id": "incomplete_run",
+            "policy_id": "multi_teacher_oracle",
+            "split_type": "full_30",
+            "scenario_id": f"building_{i:02d}/weather_{i:02d}",
+            "building_id": f"building_{i:02d}",
+            "weather": f"weather_{i:02d}",
+            "total_steps": 8640,
+            "total_reward": -1.0,
+            "mean_reward": -1.0 / 8640,
+            "abs_mean_reward": 1.0 / 8640,
+            "productivity_regret": 0.1,
+            "energy_cost": 0.1,
+            "carbon_emission": 0.1,
+            "inference_ms_per_step": 0.5,
+            "wall_time_sec": 1.0,
+            "nan_count": 0,
+        }
+        for i in range(29)
+    ]
+    write_shard_csv(
+        incomplete_rows, shards_dir / "shard_incomplete_run_TV1_s0_s0of6.csv"
+    )
+    results_path = tmp_path / "results.csv"
+    monkeypatch.setattr("scripts.run_benchmark.DEFAULT_SHARDS_DIR", shards_dir)
+    monkeypatch.setattr("scripts.run_benchmark.DEFAULT_RESULTS_CSV", results_path)
+
+    with pytest.raises(RuntimeError, match="29/30 unique scenarios"):
+        run_benchmark_main(
+            [
+                "--run-id",
+                "incomplete_run",
+                "--split",
+                "full_30",
+                "--policies",
+                "multi_teacher_oracle",
+                "--merge-only",
+            ]
+        )
+
+    assert not results_path.exists()
+
+
+def test_write_shard_csv_refuses_to_replace_by_default(tmp_path: Path):
+    shard_path = tmp_path / "shard.csv"
+    write_shard_csv([], shard_path)
+
+    with pytest.raises(FileExistsError):
+        write_shard_csv([], shard_path)

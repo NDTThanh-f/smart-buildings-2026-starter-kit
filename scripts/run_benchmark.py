@@ -6,9 +6,10 @@ Implements the Stage 1 automation pipeline in PLAN.md:
   buildings and all 5 weather stations.
 - Runs scenarios in parallel (default 4 workers/session, fallback 2 workers)
   without modifying ``smart_buildings/evaluate.py``.
-- Supports 15+15 (or N-way) session sharding via ``--shard-index`` /
+- Supports global N-way session sharding via ``--shard-index`` /
   ``--total-shards`` sharing a single ``--run-id``.
-- Writes worker shards to ``data/shard_<run_id>_<worker_id>.csv``, upserts by
+- Writes one CSV per session to
+  ``data/shard_<run_id>_<owner>_<session_id>_s<index>of<total>.csv``, upserts by
   ``(run_id, policy_id, split_type, scenario_id)`` into
   ``artifacts/results/per_scenario_results.csv``, computes mean/median/worst,
   cross-checks ``score_leaderboard.py``, and records ``artifacts/manifests/<run_id>.json``.
@@ -21,6 +22,7 @@ import concurrent.futures
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -34,7 +36,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.utils.manifest import RunTimer, VAL_BUILDING_IDS, save_manifest
+from src.utils.manifest import VAL_BUILDING_IDS, RunTimer, save_manifest
+from src.utils.sharding import select_shard
 
 # Fixed 6-scenario Proxy set covering all 6 validation buildings and all 5 weather stations.
 PROXY_6_SCENARIOS: tuple[tuple[str, str], ...] = (
@@ -76,6 +79,33 @@ RESULTS_COLUMNS = [
     "wall_time_sec",
     "nan_count",
 ]
+
+
+def build_shard_path(
+    run_id: str,
+    owner: str,
+    session_id: str,
+    shard_index: int,
+    total_shards: int,
+    shards_dir: Path = DEFAULT_SHARDS_DIR,
+) -> Path:
+    """Build a collision-resistant path for one Kaggle session shard."""
+    for label, value in (
+        ("run_id", run_id),
+        ("owner", owner),
+        ("session_id", session_id),
+    ):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+            raise ValueError(f"{label} must be a filesystem-safe identifier.")
+    if run_id.endswith("."):
+        raise ValueError("run_id cannot end with a dot.")
+    if total_shards <= 0 or not 0 <= shard_index < total_shards:
+        raise ValueError(
+            f"shard_index must be in [0, {total_shards - 1}], got {shard_index}"
+        )
+    return shards_dir / (
+        f"shard_{run_id}_{owner}_{session_id}_s{shard_index}of{total_shards}.csv"
+    )
 
 
 def _resolve_policy_class(policy_id: str) -> type[Any]:
@@ -148,21 +178,6 @@ def resolve_scenarios(
     raise ValueError(
         f"Unsupported split_type='{split_type}'. Expected one of: smoke, proxy_6, full_30, custom"
     )
-
-
-def select_shard(
-    items: list[tuple[str, str]],
-    shard_index: int = 0,
-    total_shards: int = 1,
-) -> list[tuple[str, str]]:
-    """Deterministically slice scenario list for multi-session splitting (e.g. 15+15)."""
-    if total_shards <= 0:
-        raise ValueError(f"total_shards must be >= 1, got {total_shards}")
-    if shard_index < 0 or shard_index >= total_shards:
-        raise ValueError(
-            f"shard_index must be in [0, {total_shards - 1}], got {shard_index}"
-        )
-    return [item for idx, item in enumerate(items) if idx % total_shards == shard_index]
 
 
 def _get_peak_ram_mb() -> float:
@@ -342,15 +357,19 @@ def run_tasks_parallel(
         raise
 
 
-def write_shard_csv(rows: list[dict[str, Any]], shard_path: Path) -> Path:
-    """Persist worker shard rows to data/shard_<run_id>_<worker_id>.csv."""
+def write_shard_csv(
+    rows: list[dict[str, Any]], shard_path: Path, overwrite: bool = False
+) -> Path:
+    """Persist one session shard without replacing an existing shard."""
     shard_path.parent.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(rows)
     for col in RESULTS_COLUMNS:
         if col not in df.columns:
             df[col] = np.nan
     df = df[RESULTS_COLUMNS]
-    df.to_csv(shard_path, index=False)
+    mode = "w" if overwrite else "x"
+    with shard_path.open(mode, encoding="utf-8", newline="") as output_file:
+        df.to_csv(output_file, index=False)
     return shard_path
 
 
@@ -388,7 +407,9 @@ def summarize_and_verify(
     """Compute mean/median/worst per policy for run_id and verify scenario uniqueness."""
     sub = df[(df["run_id"] == run_id) & (df["split_type"] == split_type)].copy()
     if sub.empty:
-        raise RuntimeError(f"No rows found for run_id={run_id}, split_type={split_type}")
+        raise RuntimeError(
+            f"No rows found for run_id={run_id}, split_type={split_type}"
+        )
 
     expected_count = {"proxy_6": 6, "full_30": 30}.get(split_type)
     base_data: dict[str, dict[str, float]] = {}
@@ -401,9 +422,9 @@ def summarize_and_verify(
     for policy_id, grp in sub.groupby("policy_id"):
         unique_scenarios = grp["scenario_id"].nunique()
         if expected_count is not None and unique_scenarios != expected_count:
-            print(
-                f"  [WARNING] {policy_id}: {unique_scenarios}/{expected_count} unique scenarios "
-                "(incomplete shard merge)"
+            raise RuntimeError(
+                f"Incomplete shard merge for policy={policy_id}: "
+                f"{unique_scenarios}/{expected_count} unique scenarios."
             )
         scores = grp["abs_mean_reward"].to_numpy(dtype=float)
         mean_s = float(np.mean(scores))
@@ -494,16 +515,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Steps per episode (default: 288 for smoke, 8640 otherwise).",
     )
-    ap.add_argument("--workers", type=int, default=4, help="Parallel worker processes (default: 4).")
+    ap.add_argument(
+        "--workers", type=int, default=4, help="Parallel worker processes (default: 4)."
+    )
     ap.add_argument(
         "--fallback-workers",
         type=int,
         default=2,
         help="Fallback workers if pool fails (default: 2).",
     )
-    ap.add_argument("--shard-index", type=int, default=0, help="Session shard index (0-based).")
-    ap.add_argument("--total-shards", type=int, default=1, help="Total session shards (e.g. 2 for 15+15).")
-    ap.add_argument("--worker-id", default=None, help="Shard label (default: s<shard_index>).")
+    ap.add_argument(
+        "--shard-index",
+        "--shard-id",
+        "--shard_id",
+        dest="shard_index",
+        type=int,
+        default=0,
+        help="Global session shard index (0-based).",
+    )
+    ap.add_argument(
+        "--total-shards",
+        type=int,
+        default=1,
+        help="Total global session shards (e.g. 6 for the 60-building/full30 plan).",
+    )
+    ap.add_argument(
+        "--session-id",
+        "--session_id",
+        "--worker-id",
+        dest="session_id",
+        default=None,
+        help="Owner-local Kaggle session label (default: s<shard_index>).",
+    )
     ap.add_argument(
         "--merge-only",
         action="store_true",
@@ -515,9 +558,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Only write this session's shard CSV without merging/manifest (used on secondary session).",
     )
     ap.add_argument("--owner", default="TV2", help="Owner tag for manifest.")
+    ap.add_argument(
+        "--overwrite-shard",
+        action="store_true",
+        help="Replace this session's shard file if it already exists.",
+    )
     ap.add_argument("--seed", type=int, default=0, help="Seed recorded in manifest.")
     ap.add_argument("--quota-cycle", default="cycle_1_d1_d5", help="Quota cycle tag.")
-    ap.add_argument("--overwrite-manifest", action="store_true", help="Overwrite manifest if exists.")
+    ap.add_argument(
+        "--overwrite-manifest",
+        action="store_true",
+        help="Overwrite manifest if exists.",
+    )
     return ap
 
 
@@ -526,13 +578,28 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     timer = RunTimer()
 
-    num_steps = args.steps if args.steps is not None else (288 if args.split == "smoke" else 8640)
-    worker_id = args.worker_id or f"s{args.shard_index}of{args.total_shards}"
-    shard_path = DEFAULT_SHARDS_DIR / f"shard_{args.run_id}_{worker_id}.csv"
+    num_steps = (
+        args.steps
+        if args.steps is not None
+        else (288 if args.split == "smoke" else 8640)
+    )
+    session_id = args.session_id or f"s{args.shard_index}"
+    shard_path = build_shard_path(
+        run_id=args.run_id,
+        owner=args.owner,
+        session_id=session_id,
+        shard_index=args.shard_index,
+        total_shards=args.total_shards,
+    )
     eval_tree_dir = DEFAULT_EVAL_TREES_DIR / args.run_id
 
     peak_ram_mb = 0.0
     if not args.merge_only:
+        if shard_path.exists() and not args.overwrite_shard:
+            raise FileExistsError(
+                f"Shard already exists: {shard_path}. Use a new run-id or "
+                "--overwrite-shard to replace it intentionally."
+            )
         all_pairs = resolve_scenarios(
             split_type=args.split,
             scenarios_dir=args.scenarios_dir,
@@ -565,13 +632,30 @@ def main(argv: list[str] | None = None) -> int:
         )
         if rows:
             peak_ram_mb = max(float(r.get("peak_ram_mb", 0.0)) for r in rows)
-        write_shard_csv(rows, shard_path)
+        write_shard_csv(rows, shard_path, overwrite=args.overwrite_shard)
         print(f"[Benchmark] Wrote shard CSV: {shard_path} ({len(rows)} rows)")
 
     if args.skip_merge:
         return 0
 
     shard_paths = sorted(DEFAULT_SHARDS_DIR.glob(f"shard_{args.run_id}_*.csv"))
+    shard_frames = [
+        pd.read_csv(path)
+        for path in shard_paths
+        if path.exists() and path.stat().st_size > 0
+    ]
+    if not shard_frames:
+        raise RuntimeError(f"No non-empty shard files found for run_id={args.run_id}")
+    incoming_df = pd.concat(shard_frames, ignore_index=True)
+    incoming_summary = summarize_and_verify(
+        incoming_df, run_id=args.run_id, split_type=args.split
+    )
+    missing_policies = set(args.policies) - set(incoming_summary)
+    if missing_policies:
+        raise RuntimeError(
+            f"No shard results found for requested policies: {sorted(missing_policies)}"
+        )
+
     merged_df = upsert_per_scenario_results(shard_paths, DEFAULT_RESULTS_CSV)
     print(f"[Benchmark] Upserted shards into {DEFAULT_RESULTS_CSV}")
 
@@ -582,9 +666,18 @@ def main(argv: list[str] | None = None) -> int:
     if num_steps == 8640 and eval_tree_dir.exists():
         expect = 6 if args.split == "proxy_6" else (30 if args.split == "full_30" else None)
         for p_id in args.policies:
-            run_score_leaderboard_crosscheck(eval_tree_dir, p_id, expect=expect)
+            return_code = run_score_leaderboard_crosscheck(
+                eval_tree_dir, p_id, expect=expect
+            )
+            if return_code != 0:
+                raise RuntimeError(
+                    f"score_leaderboard.py cross-check failed for {p_id} "
+                    f"with exit code {return_code}."
+                )
 
-    sub = merged_df[(merged_df["run_id"] == args.run_id) & (merged_df["split_type"] == args.split)]
+    sub = merged_df[
+        (merged_df["run_id"] == args.run_id) & (merged_df["split_type"] == args.split)
+    ]
     building_ids = sorted(sub["building_id"].astype(str).unique().tolist())
     scenario_ids = sorted(sub["scenario_id"].astype(str).unique().tolist())
     manifest_split = (
@@ -605,7 +698,10 @@ def main(argv: list[str] | None = None) -> int:
         "split_type": args.split,
         "steps_per_episode": num_steps,
         "workers": args.workers,
+        "total_shards": args.total_shards,
     }
+    if not args.merge_only:
+        manifest_cfg.update({"session_id": session_id, "shard_index": args.shard_index})
     manifest_stats = {
         "split": manifest_split,
         "building_ids": building_ids,
