@@ -91,6 +91,33 @@ def test_rebuild_registry_leaves_scores_blank_when_unscored(tmp_path):
     assert row["worst_score"] == ""
 
 
+def test_rebuild_registry_skips_data_audit_json(tmp_path):
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir()
+    (manifests_dir / "data_audit_synth_1b_smoke_v1.json").write_text(
+        json.dumps({
+            "run_id": "synth_1b_smoke_v1",
+            "audit_overlap_count": 0,
+            "num_buildings": 1,
+        }),
+        encoding="utf-8",
+    )
+    (manifests_dir / "synth_1b_smoke_v1.json").write_text(
+        json.dumps(_manifest(
+            "synth_1b_smoke_v1",
+            "TV2",
+            "generate_synthetic_train_envs",
+        )),
+        encoding="utf-8",
+    )
+
+    rebuild_run_registry(manifests_dir, tmp_path / "run_registry.csv")
+
+    with (tmp_path / "run_registry.csv").open("r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [row["run_id"] for row in rows] == ["synth_1b_smoke_v1"]
+
+
 def test_rebuild_registry_rejects_duplicate_different_content(tmp_path):
     manifests_dir = tmp_path / "manifests"
     manifests_dir.mkdir()

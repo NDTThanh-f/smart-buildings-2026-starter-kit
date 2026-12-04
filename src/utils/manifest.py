@@ -494,6 +494,8 @@ def rebuild_run_registry(
     payload_by_key: dict[tuple[str, int], dict[str, Any]] = {}
 
     for manifest_path in sorted(manifest_dir.glob("*.json"), key=lambda p: p.name):
+        if manifest_path.name.startswith("data_audit_"):
+            continue
         with manifest_path.open("r", encoding="utf-8") as f:
             payload = json.load(f)
         if not isinstance(payload, dict):
