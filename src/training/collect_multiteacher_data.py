@@ -335,13 +335,16 @@ def build_output_stem(
         )
     if owner not in {"TV1", "TV2"}:
         raise ValueError("owner must be TV1 or TV2.")
-    if session_id not in {"s0", "s1", "s2"}:
-        raise ValueError("session_id must be s0, s1, or s2.")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", session_id):
+        raise ValueError(
+            "session_id must contain only letters, digits, and hyphens "
+            "(for example k0-20261204-1105)."
+        )
     if total_shards <= 0 or not 0 <= shard_index < total_shards:
         raise ValueError(
             f"shard_index must be in [0, {total_shards - 1}], got {shard_index}"
         )
-    return f"rollout_{run_id}_{owner}_{session_id}_s{shard_index}of{total_shards}"
+    return f"rollout_{run_id}_{session_id}_s{shard_index}of{total_shards}"
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -356,7 +359,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--session-id",
         "--session_id",
         required=True,
-        choices=["s0", "s1", "s2"],
         help="Owner-local Kaggle notebook session label.",
     )
     parser.add_argument(

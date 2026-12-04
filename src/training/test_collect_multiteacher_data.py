@@ -41,10 +41,10 @@ def test_load_scenario_pairs_validates_and_preserves_index_order(tmp_path: Path)
     ]
 
 
-def test_rollout_stem_encodes_owner_session_and_global_shard():
+def test_rollout_stem_encodes_session_and_global_shard_without_owner():
     assert (
         build_output_stem("stage1_v1", "TV2", "s1", shard_index=4, total_shards=6)
-        == "rollout_stage1_v1_TV2_s1_s4of6"
+        == "rollout_stage1_v1_s1_s4of6"
     )
 
     with pytest.raises(ValueError, match="shard_index"):
@@ -218,7 +218,7 @@ def test_collector_writes_session_specific_archive_and_manifest(
     ]
 
     assert collect_main(args) == 0
-    stem = "rollout_stage1_test_TV2_s1_s4of6"
+    stem = "rollout_stage1_test_s1_s4of6"
     archive_path = output_dir / f"{stem}.npz"
     manifest_path = output_dir / f"{stem}.json"
     assert archive_path.is_file()
