@@ -111,6 +111,7 @@ def _dummy_obs(
     outside=290.0,
     water=345.0,
     comfort_now=1.0,
+    comfort_soon=None,
     occupants=2.0,
     hour=10.0,
 ) -> np.ndarray:
@@ -126,7 +127,9 @@ def _dummy_obs(
     obs[idx["ahu_1_supply_air_temperature_sensor"]] = 290.0
     obs[idx["hws_supply_water_temperature_sensor"]] = water
     obs[idx["comfort_mode_now"]] = comfort_now
-    obs[idx["comfort_mode_soon"]] = comfort_now
+    obs[idx["comfort_mode_soon"]] = (
+        comfort_now if comfort_soon is None else comfort_soon
+    )
     obs[idx["num_occupants"]] = occupants
     ang = 2.0 * np.pi * hour / 24.0
     obs[idx["hod_cos_000"]] = np.cos(ang)
@@ -195,17 +198,191 @@ def test_lookahead_falls_back_when_error_high():
     policy = V28Lookahead(meta)
     obs = _dummy_obs(meta)
     policy.step_count = 40
-    policy.model_error = np.full(policy.n_zones, 0.50)  # > 0.12 threshold
-    low_la, high_la, _ = policy._band(obs, np.array([295.0, 295.5]))
+    policy.forecast_12_error = 0.50  # > 0.12 threshold
+    temp = np.array([295.0, 295.5])
+    policy.slow_temperature = temp.copy()
+    low_la, high_la, _ = policy._band(obs, temp)
     assert policy.lookahead_active_last_step is False
 
     # Compare directly against V28Reactive with identical state
     ref = V28Reactive(meta)
     ref.step_count = 40
-    ref.model_error = np.full(ref.n_zones, 0.50)
     low_re, high_re, _ = ref._band(obs, np.array([295.0, 295.5]))
     assert np.allclose(low_la, low_re)
     assert np.allclose(high_la, high_re)
+
+
+def test_lookahead_skips_rollout_when_schedule_says_unoccupied(monkeypatch):
+    meta = _dummy_metadata()
+    policy = V28Lookahead(meta)
+    obs = _dummy_obs(
+        meta,
+        comfort_now=0.0,
+        comfort_soon=0.0,
+        hour=10.0,
+    )
+    # These cyclic values must not override the schedule sensors.
+    indices = {name: i for i, name in enumerate(meta["observation_field_names"])}
+    obs[indices["dow_cos_000"]] = 0.0
+    obs[indices["dow_sin_000"]] = 1.0
+
+    def unexpected_rollout(*args, **kwargs):
+        pytest.fail("Lookahead should not run when both schedule flags are false")
+
+    monkeypatch.setattr(policy, "_rollout_free_drift_12", unexpected_rollout)
+    policy._band(obs, np.array([295.0, 295.5]))
+
+    assert policy.lookahead_active_last_step is False
+    assert not policy._pending_12_step_hindcasts
+
+
+def test_rollout_tracks_only_open_comfort_steps():
+    meta = _dummy_metadata()
+    policy = V28Lookahead(meta)
+    policy._free_drift = lambda temp, outside, mode, observer_mode: np.ones_like(temp)
+    temp = np.array([295.0, 296.0])
+    outside = np.array([290.0, 290.0])
+
+    _, min_at_close, max_at_close = policy._rollout_free_drift_12(
+        temp, outside, 18.0, now=True, soon=False
+    )
+    assert np.allclose(min_at_close, temp + 1.0)
+    assert np.allclose(max_at_close, temp + 11.0)
+
+    _, min_before_open, max_before_open = policy._rollout_free_drift_12(
+        temp, outside, 5.5, now=False, soon=True
+    )
+    assert np.allclose(min_before_open, temp + 6.0)
+    assert np.allclose(max_before_open, temp + 12.0)
+
+
+def test_lookahead_hindcast_uses_frozen_model_and_updates_error_ema():
+    meta = _dummy_metadata()
+    policy = V28Lookahead(meta)
+    temp = np.array([295.0, 295.5])
+    policy.slow_temperature = temp.copy()
+    policy.ref_theta.fill(0.0)
+    policy.ref_residual.fill(0.0)
+    action_record = {
+        "outside": np.full(policy.n_zones, 290.0),
+        "mode": True,
+        "slow": temp.copy(),
+        "conductance": np.full(policy.n_zones, 10.0),
+        "supply": np.full(policy.n_zones, 290.0),
+        "reheat": np.zeros(policy.n_zones),
+    }
+
+    policy._start_12_step_hindcast(temp)
+    policy.ref_theta[:, 0] = 100.0
+    for _ in range(policy.LOOKAHEAD_STEPS):
+        policy._advance_12_step_hindcasts(action_record, temp + 0.2)
+
+    assert policy.forecast_12_error == pytest.approx(0.2)
+    assert policy.last_forecast_error_k == pytest.approx(0.2)
+    assert not policy._pending_12_step_hindcasts
+
+    policy.ref_theta.fill(0.0)
+    policy.ref_residual.fill(0.0)
+    policy._start_12_step_hindcast(temp + 0.2)
+    for _ in range(policy.LOOKAHEAD_STEPS):
+        policy._advance_12_step_hindcasts(action_record, temp + 0.3)
+    assert policy.forecast_12_error == pytest.approx(0.18)
+
+
+def test_lookahead_hindcast_uses_transition_aligned_history_action(monkeypatch):
+    meta = _dummy_metadata()
+    policy = V28Lookahead(meta)
+    policy.previous_observed = np.array([295.0, 295.5])
+    actions = [
+        {"conductance": np.array([float(i), float(i)])}
+        for i in range(3)
+    ]
+    policy.history.extend(actions)
+    selected = []
+    monkeypatch.setattr(
+        policy,
+        "_advance_12_step_hindcasts",
+        lambda action, observed: selected.append(action),
+    )
+    monkeypatch.setattr(V28Reactive, "_learn", lambda self, observed: None)
+
+    policy._learn(np.array([295.1, 295.6]))
+
+    assert len(selected) == 1
+    assert selected[0] is actions[-2]
+
+
+def test_lookahead_precool_requires_cool_outside_and_preheat_requires_saturated_valve():
+    meta = _dummy_metadata()
+    obs_hot_outside = _dummy_obs(meta, outside=300.0)
+    obs_cool_outside = _dummy_obs(meta, outside=290.0)
+    temp = np.array([295.0, 295.5])
+
+    hot_policy = V28Lookahead(meta)
+    hot_policy.step_count = 40
+    hot_policy.forecast_12_error = 0.0
+    hot_policy._free_drift = lambda t, outside, mode, observer_mode: np.ones_like(t)
+    _, hot_high, _ = hot_policy._band(obs_hot_outside, temp)
+    hot_reference = V28Reactive(meta)
+    _, reference_high, _ = hot_reference._band(obs_hot_outside, temp)
+    assert np.allclose(hot_high, reference_high)
+
+    cool_policy = V28Lookahead(meta)
+    cool_policy.step_count = 40
+    cool_policy.forecast_12_error = 0.0
+    cool_policy._free_drift = lambda t, outside, mode, observer_mode: np.ones_like(t)
+    _, cool_high, _ = cool_policy._band(obs_cool_outside, temp)
+    assert np.all(cool_high < reference_high)
+
+    preopen_obs = _dummy_obs(
+        meta,
+        comfort_now=0.0,
+        comfort_soon=1.0,
+        hour=5.5,
+    )
+    preopen_policy = V28Lookahead(meta)
+    preopen_policy.step_count = 40
+    preopen_policy.forecast_12_error = 0.0
+    preopen_policy.last_valve_max = 1.0
+    preopen_policy.slow_temperature = temp.copy()
+    preopen_policy._free_drift = lambda t, outside, mode, observer_mode: -np.ones_like(t)
+    preopen_low, _, _ = preopen_policy._band(preopen_obs, temp)
+    preopen_reference = V28Reactive(meta)
+    preopen_reference.slow_temperature = temp.copy()
+    reference_low, _, _ = preopen_reference._band(preopen_obs, temp)
+    assert np.allclose(preopen_low, reference_low)
+
+    occupied_policy = V28Lookahead(meta)
+    occupied_policy.step_count = 40
+    occupied_policy.forecast_12_error = 0.0
+    occupied_policy._free_drift = lambda t, outside, mode, observer_mode: -np.ones_like(t)
+    no_valve_low, _, _ = occupied_policy._band(obs_hot_outside, temp)
+    occupied_policy = V28Lookahead(meta)
+    occupied_policy.step_count = 40
+    occupied_policy.forecast_12_error = 0.0
+    occupied_policy.last_valve_max = 0.9
+    occupied_policy._free_drift = lambda t, outside, mode, observer_mode: -np.ones_like(t)
+    saturated_valve_low, _, _ = occupied_policy._band(obs_hot_outside, temp)
+    assert np.all(saturated_valve_low > no_valve_low)
+
+
+def test_oracle_copies_selected_teacher_history_without_sharing_arrays():
+    meta = _dummy_metadata()
+    oracle = MultiTeacherOracle(meta)
+    obs = _dummy_obs(meta)
+
+    _, info = oracle.get_action_with_info(obs)
+    winner = oracle.reactive if info["selected_teacher"] == "reactive" else oracle.lookahead
+    loser = oracle.lookahead if winner is oracle.reactive else oracle.reactive
+
+    for key, value in winner.history[-1].items():
+        if isinstance(value, np.ndarray):
+            assert np.array_equal(value, loser.history[-1][key])
+            assert not np.shares_memory(value, loser.history[-1][key])
+
+    original = winner.history[-1]["reheat"].copy()
+    loser.history[-1]["reheat"][:] = 0.0
+    assert np.array_equal(winner.history[-1]["reheat"], original)
 
 
 def test_audit_overlap_and_weather_pairings():

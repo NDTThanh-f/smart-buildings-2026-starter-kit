@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -293,8 +294,25 @@ def evaluate_single_scenario(task: dict[str, Any]) -> dict[str, Any]:
         "total_normalized_energy_cost": energy_cost,
         "total_normalized_carbon_emission": carbon_em,
     }
-    with (summary_dir / "summary.json").open("w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+    summary_path = summary_dir / "summary.json"
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=summary_dir,
+            prefix=f".{summary_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temporary_path = Path(f.name)
+            json.dump(summary, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, summary_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
     return {
         "run_id": run_id,
@@ -394,7 +412,26 @@ def upsert_per_scenario_results(
     combined = combined.drop_duplicates(subset=key_cols, keep="last")
     combined = combined.sort_values(key_cols).reset_index(drop=True)
     combined = combined[RESULTS_COLUMNS]
-    combined.to_csv(results_csv, index=False)
+    results_csv.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=results_csv.parent,
+            prefix=f".{results_csv.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output_file:
+            temporary_path = Path(output_file.name)
+            combined.to_csv(output_file, index=False)
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        os.replace(temporary_path, results_csv)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     return combined
 
 

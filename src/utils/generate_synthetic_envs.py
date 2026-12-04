@@ -18,6 +18,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,7 @@ def generate_synthetic_buildings(
     output_dir: Path = DEFAULT_SYNTH_BUILDINGS_DIR,
     use_materials: bool = True,
     max_seed_attempts: int = 1000,
+    overwrite: bool = False,
 ) -> tuple[list[dict[str, Any]], list[int], list[Path]]:
     """Sample ``count`` valid buildings starting from ``start_seed`` (>= 500)."""
     if start_seed < 500:
@@ -148,8 +150,29 @@ def generate_synthetic_buildings(
         if mats is not None:
             cfg["materials"] = mats
         yaml_path = output_dir / f"{cfg['name']}.yaml"
-        with yaml_path.open("w", encoding="utf-8") as f:
-            yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
+        if yaml_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"Synthetic building already exists: {yaml_path}. "
+                "Use --overwrite only to replace the generated building intentionally."
+            )
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=yaml_path.parent,
+                prefix=f".{yaml_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temporary_path = Path(f.name)
+                yaml.dump(cfg, f, default_flow_style=False, sort_keys=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, yaml_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
         written_paths.append(yaml_path)
 
     building_ids = [str(cfg["name"]) for cfg in valid_configs]
@@ -270,6 +293,7 @@ def write_scenario_index(
     scenarios_dir: Path,
     scenario_records: list[dict[str, Any]],
     skipped_seeds: list[int],
+    overwrite: bool = False,
 ) -> Path:
     """Save a reproducible index of generated training scenarios under data/."""
     index_path = scenarios_dir / "synthetic_set.yaml"
@@ -287,8 +311,29 @@ def write_scenario_index(
             for r in scenario_records
         ],
     }
-    with index_path.open("w", encoding="utf-8") as f:
-        yaml.dump(payload, f, default_flow_style=False, sort_keys=False)
+    if index_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Synthetic scenario index already exists: {index_path}. "
+            "Use --overwrite only to replace it intentionally."
+        )
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=index_path.parent,
+            prefix=f".{index_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temporary_path = Path(f.name)
+            yaml.dump(payload, f, default_flow_style=False, sort_keys=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, index_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     return index_path
 
 
@@ -345,8 +390,29 @@ def write_audit_artifact(
     manifest_dir.mkdir(parents=True, exist_ok=True)
     if audit_path is None:
         audit_path = manifest_dir / f"data_audit_{run_id}.json"
-    with audit_path.open("w", encoding="utf-8") as f:
-        json.dump(audit_payload, f, indent=2, ensure_ascii=False)
+    if audit_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Data audit already exists: {audit_path}. "
+            "Use --overwrite only to replace it intentionally."
+        )
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=audit_path.parent,
+            prefix=f".{audit_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temporary_path = Path(f.name)
+            json.dump(audit_payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, audit_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
     manifest_cfg = {
         "owner": "TV2",
@@ -440,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         shape=args.shape,
         output_dir=args.buildings_dir,
         use_materials=not args.no_materials,
+        overwrite=args.overwrite,
     )
     print(
         f"[SyntheticEnv] Generated {len(configs)} valid buildings "
@@ -455,7 +522,12 @@ def main(argv: list[str] | None = None) -> int:
             scenarios_dir=args.scenarios_dir,
             pairing_seed=args.start_seed,
         )
-        index_path = write_scenario_index(args.scenarios_dir, scenario_records, skipped_seeds)
+        index_path = write_scenario_index(
+            args.scenarios_dir,
+            scenario_records,
+            skipped_seeds,
+            overwrite=args.overwrite,
+        )
         print(f"[SyntheticEnv] Wrote scenario index: {index_path}")
 
     manifest_path, audit_path = write_audit_artifact(

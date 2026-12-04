@@ -13,6 +13,8 @@ import re
 import subprocess
 import tempfile
 import time
+import argparse
+import csv
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,6 +60,32 @@ REQUIRED_MANIFEST_FIELDS = frozenset({
     "model_version",
     "compute",
 })
+
+VALID_RUN_REGISTRY_STAGES = frozenset({
+    "teacher",
+    "rollout",
+    "bc",
+    "dagger",
+    "student",
+    "ensemble",
+    "benchmark",
+    "submission",
+})
+VALID_RUN_STATUSES = frozenset({"running", "completed", "selected", "submitted"})
+RUN_REGISTRY_COLUMNS = (
+    "run_id",
+    "round",
+    "owner",
+    "stage",
+    "arch",
+    "split",
+    "mean_score",
+    "median_score",
+    "worst_score",
+    "estimated_gpu_hours",
+    "manifest_path",
+    "updated_at",
+)
 
 
 class RunTimer:
@@ -354,6 +382,233 @@ def get_compute_stats(
     }
 
 
+def _registry_round(config: dict[str, Any]) -> int:
+    value = config.get("round", 0)
+    if isinstance(value, bool):
+        raise ValueError("[Run Registry Error] 'round' must be an integer in 0..4.")
+    try:
+        round_number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("[Run Registry Error] 'round' must be an integer in 0..4.") from exc
+    if not 0 <= round_number <= 4:
+        raise ValueError("[Run Registry Error] 'round' must be an integer in 0..4.")
+    return round_number
+
+
+def _infer_registry_stage(task: str, config: dict[str, Any]) -> str:
+    configured = str(config.get("stage", "")).strip().lower()
+    if configured in VALID_RUN_REGISTRY_STAGES:
+        return configured
+
+    task_lower = task.lower()
+    if "dagger" in task_lower:
+        return "dagger"
+    if "ensemble" in task_lower:
+        return "ensemble"
+    if "rollout" in task_lower or "collect" in task_lower:
+        return "rollout"
+    if "distill" in task_lower or "student_bc" in task_lower:
+        return "bc"
+    if "benchmark" in task_lower or "synthetic" in task_lower:
+        return "benchmark"
+    if "teacher" in task_lower or "v28" in task_lower:
+        return "teacher"
+    if "submission" in task_lower or "sub" in task_lower:
+        return "submission"
+    return "benchmark"
+
+
+def _infer_registry_arch(config: dict[str, Any], manifest: dict[str, Any]) -> str:
+    configured = str(config.get("arch", "")).strip()
+    if configured:
+        return configured
+
+    teacher_version = str(manifest.get("teacher_version", "none")).strip()
+    model_version = str(manifest.get("model_version", "none")).strip()
+    if teacher_version and teacher_version != "none":
+        return teacher_version
+    if model_version and model_version != "none":
+        return model_version
+
+    task = str(manifest.get("task", "")).strip()
+    if "pid_water" in task:
+        return "pid_water"
+    if "v28_reactive" in task:
+        return "v28_reactive"
+    if "v28_lookahead" in task:
+        return "v28_lookahead"
+    if "multi_teacher" in task:
+        return "multi_teacher_oracle"
+    return "none"
+
+
+def _registry_scores(manifest: dict[str, Any]) -> tuple[str, str, str]:
+    metrics = manifest.get("metrics")
+    if not isinstance(metrics, dict):
+        return "", "", ""
+
+    for key in ("mean_score", "median_score", "worst_score"):
+        if key not in metrics:
+            continue
+
+    direct = (
+        metrics.get("mean_score"),
+        metrics.get("median_score"),
+        metrics.get("worst_score"),
+    )
+    if any(value is not None for value in direct):
+        return tuple(
+            "" if value is None else str(value)
+            for value in direct
+        )
+
+    summary_by_policy = metrics.get("summary_by_policy")
+    if isinstance(summary_by_policy, dict) and len(summary_by_policy) == 1:
+        summary = next(iter(summary_by_policy.values()))
+        if isinstance(summary, dict):
+            mean_value = summary.get("mean", summary.get("mean_score"))
+            median_value = summary.get("median", summary.get("median_score"))
+            worst_value = summary.get("worst", summary.get("worst_score"))
+            return (
+                "" if mean_value is None else str(mean_value),
+                "" if median_value is None else str(median_value),
+                "" if worst_value is None else str(worst_value),
+            )
+    return "", "", ""
+
+
+def rebuild_run_registry(
+    manifests_dir: str | Path = "artifacts/manifests",
+    registry_path: str | Path | None = None,
+) -> Path:
+    """Rebuild run_registry.csv exclusively from tracked Run Manifest JSON files."""
+    manifest_dir = Path(manifests_dir)
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+
+    if registry_path is None:
+        registry_path = manifest_dir.parent / "results" / "run_registry.csv"
+    output_path = Path(registry_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    rows: dict[tuple[str, int], dict[str, str]] = {}
+    payload_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+
+    for manifest_path in sorted(manifest_dir.glob("*.json"), key=lambda p: p.name):
+        with manifest_path.open("r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"[Run Registry Error] Manifest '{manifest_path}' must contain a JSON object."
+            )
+
+        run_id = str(payload.get("run_id", "")).strip()
+        if not run_id:
+            raise ValueError(
+                f"[Run Registry Error] Manifest '{manifest_path}' has no run_id."
+            )
+
+        config = payload.get("config")
+        config = config if isinstance(config, dict) else {}
+        round_value = payload.get("round", config.get("round", 0))
+        try:
+            round_number = int(round_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"[Run Registry Error] Manifest '{manifest_path}' has invalid round."
+            ) from exc
+        if isinstance(round_value, bool) or not 0 <= round_number <= 4:
+            raise ValueError(
+                f"[Run Registry Error] Manifest '{manifest_path}' round must be 0..4."
+            )
+
+        owner = str(payload.get("owner", config.get("owner", ""))).strip().lower()
+        task = str(payload.get("task", config.get("task", ""))).strip()
+        stage = str(payload.get("stage", config.get("stage", ""))).strip().lower()
+        if stage not in VALID_RUN_REGISTRY_STAGES:
+            stage = _infer_registry_stage(task, config)
+
+        status = str(payload.get("status", config.get("status", "completed"))).strip().lower()
+        if status not in VALID_RUN_STATUSES:
+            raise ValueError(
+                f"[Run Registry Error] Manifest '{manifest_path}' has invalid status '{status}'."
+            )
+
+        key = (run_id, round_number)
+        previous_payload = payload_by_key.get(key)
+        if previous_payload is not None and previous_payload != payload:
+            raise ValueError(
+                f"[Run Registry Error] Duplicate key (run_id={run_id}, round={round_number}) "
+                f"with different manifest content: '{manifest_path}'."
+            )
+        payload_by_key[key] = payload
+
+        mean_score, median_score, worst_score = _registry_scores(payload)
+        compute = payload.get("compute")
+        compute = compute if isinstance(compute, dict) else {}
+        gpu_hours = compute.get("estimated_gpu_hours", "")
+
+        try:
+            manifest_path_text = manifest_path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        except ValueError:
+            manifest_path_text = manifest_path.as_posix()
+
+        rows[key] = {
+            "run_id": run_id,
+            "round": str(round_number),
+            "owner": owner,
+            "stage": stage,
+            "arch": _infer_registry_arch(config, payload),
+            "split": str(payload.get("split", config.get("split", ""))).strip(),
+            "mean_score": mean_score,
+            "median_score": median_score,
+            "worst_score": worst_score,
+            "estimated_gpu_hours": "" if gpu_hours is None else str(gpu_hours),
+            "manifest_path": manifest_path_text,
+            "updated_at": str(payload.get("timestamp_utc", "")).strip(),
+        }
+
+    sorted_rows = sorted(
+        rows.values(),
+        key=lambda row: (
+            row["owner"],
+            row["stage"],
+            row["run_id"],
+            int(row["round"]),
+        ),
+    )
+
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temporary_path = Path(f.name)
+            writer = csv.DictWriter(f, fieldnames=RUN_REGISTRY_COLUMNS, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(sorted_rows)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+    print(
+        f"[Run Registry] Rebuilt {output_path} "
+        f"from {len(rows)} manifest row(s)."
+    )
+    return output_path
+
+
 def save_manifest(
     run_id: str,
     config: dict[str, Any],
@@ -426,11 +681,26 @@ def save_manifest(
             "khi tạo manifest ngoài Git checkout."
         )
 
+    status = str(config.get("status", "completed")).strip().lower()
+    if status not in VALID_RUN_STATUSES:
+        raise ValueError(
+            f"[Manifest Error] status='{status}' không hợp lệ. "
+            f"Chỉ chấp nhận: {sorted(VALID_RUN_STATUSES)}"
+        )
+
     manifest_data: dict[str, Any] = {
         "run_id": str(run_id),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "owner": owner,
         "task": task,
+        "round": _registry_round(config),
+        "stage": _infer_registry_stage(task, config),
+        "arch": _infer_registry_arch(config, {
+            "teacher_version": str(config.get("teacher_version", "none")),
+            "model_version": str(config.get("model_version", "none")),
+            "task": task,
+        }),
+        "status": status,
         "git_commit_hash": commit_hash,
         "seed": seed,
         "split": norm_split,
@@ -489,6 +759,11 @@ def save_manifest(
                 temporary_path.unlink()
             except FileNotFoundError:
                 pass
+
+    rebuild_run_registry(
+        manifests_dir=out_path,
+        registry_path=out_path.parent / "results" / "run_registry.csv",
+    )
 
     print(
         f"[Manifest] Saved {file_path} | commit={safe_payload['git_commit_hash']} | "
@@ -560,3 +835,38 @@ def load_and_verify_manifest(
         f"model={data['model_version']}"
     )
     return data
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Rebuild derived run_registry.csv from Run Manifest JSON files."
+    )
+    parser.add_argument(
+        "--rebuild-registry",
+        action="store_true",
+        help="Rebuild artifacts/results/run_registry.csv.",
+    )
+    parser.add_argument(
+        "--manifests-dir",
+        default="artifacts/manifests",
+        help="Directory containing Run Manifest JSON files.",
+    )
+    parser.add_argument(
+        "--registry-path",
+        default="artifacts/results/run_registry.csv",
+        help="Destination CSV path.",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.rebuild_registry:
+        parser.error("Pass --rebuild-registry.")
+
+    rebuild_run_registry(
+        manifests_dir=args.manifests_dir,
+        registry_path=args.registry_path,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

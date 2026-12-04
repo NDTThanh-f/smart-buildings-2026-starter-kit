@@ -1,0 +1,3 @@
+run_id,round,owner,stage,arch,split,mean_score,median_score,worst_score,estimated_gpu_hours,manifest_path,updated_at
+parser_six_buildings_20261130_2226,0,tv1,benchmark,none,smoke_test,,,,0.0,artifacts/manifests/parser_six_buildings_20261130_2226.json,2026-11-30T15:31:51.041156+00:00
+pid_water_smoke_20261130_2226,0,tv1,submission,pid_water,smoke_test,,,,0.0,artifacts/manifests/pid_water_smoke_20261130_2226.json,2026-11-30T15:32:45.807565+00:00

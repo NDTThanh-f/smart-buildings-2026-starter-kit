@@ -15,7 +15,7 @@ Implements:
 
 from __future__ import annotations
 
-import math
+from collections import deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -309,50 +309,142 @@ class V28Lookahead(V28Reactive):
 
     LOOKAHEAD_STEPS = 12
     ERROR_TRUST_THRESHOLD_K = 0.12
-    MAX_PRECOOL_SHIFT_K = 0.35
-    MAX_PREHEAT_SHIFT_K = 0.35
+    MAX_PRECOOL_SHIFT_K = 0.15
+    MAX_PREHEAT_SHIFT_K = 0.10
 
     def reset(self) -> None:
         super().reset()
         self.lookahead_active_last_step = False
         self.last_forecast_error_k = float("inf")
+        self.forecast_12_error = float("inf")
+        self._pending_12_step_hindcasts: deque[dict[str, Any]] = deque(maxlen=16)
 
     def _lookahead_trusted(self, temp: np.ndarray, outside: np.ndarray) -> bool:
         if self.step_count < 24:
             return False
         if not (np.all(np.isfinite(temp)) and np.all(np.isfinite(outside))):
             return False
-        if not np.all(np.isfinite(self.model_error)):
+        if not np.isfinite(self.forecast_12_error):
             return False
-        mean_err = float(np.mean(self.model_error))
-        self.last_forecast_error_k = mean_err
-        return mean_err <= self.ERROR_TRUST_THRESHOLD_K
+        self.last_forecast_error_k = self.forecast_12_error
+        return self.forecast_12_error <= self.ERROR_TRUST_THRESHOLD_K
+
+    def _start_12_step_hindcast(self, temp: np.ndarray) -> None:
+        if (
+            self.slow_temperature is None
+            or not np.all(np.isfinite(temp))
+            or not np.all(np.isfinite(self.ref_theta))
+            or not np.all(np.isfinite(self.ref_residual))
+        ):
+            return
+
+        self._pending_12_step_hindcasts.append(
+            {
+                "predicted": temp.copy(),
+                "theta": self.ref_theta.copy(),
+                "residual": self.ref_residual.copy(),
+                "elapsed": 0,
+            }
+        )
+
+    def _advance_12_step_hindcasts(
+        self,
+        applied_action: dict[str, Any],
+        observed: np.ndarray,
+    ) -> None:
+        pending: deque[dict[str, Any]] = deque(maxlen=16)
+        for hindcast in self._pending_12_step_hindcasts:
+            features = self._features(
+                hindcast["predicted"],
+                applied_action["outside"],
+                applied_action["mode"],
+                applied_action["slow"],
+            )
+            drift = (
+                np.einsum("ij,ij->i", hindcast["theta"][:, :5], features)
+                + hindcast["residual"]
+            )
+            gain = hindcast["theta"][:, 5] / 1000.0
+            conductance = applied_action["conductance"]
+            predicted = (
+                hindcast["predicted"]
+                + drift
+                + gain
+                * (
+                    conductance * applied_action["supply"]
+                    + applied_action["reheat"]
+                )
+            ) / (1.0 + gain * conductance)
+            hindcast["predicted"] = predicted
+            hindcast["elapsed"] += 1
+
+            if hindcast["elapsed"] == self.LOOKAHEAD_STEPS:
+                error = float(np.mean(np.abs(observed - predicted)))
+                if np.isfinite(error):
+                    if np.isfinite(self.forecast_12_error):
+                        self.forecast_12_error = (
+                            0.8 * self.forecast_12_error + 0.2 * error
+                        )
+                    else:
+                        self.forecast_12_error = error
+                    self.last_forecast_error_k = self.forecast_12_error
+                else:
+                    self.forecast_12_error = float("inf")
+                    self.last_forecast_error_k = float("inf")
+            else:
+                pending.append(hindcast)
+        self._pending_12_step_hindcasts = pending
+
+    def _learn(self, observed: np.ndarray) -> None:
+        applied_action = (
+            self.history[-2]
+            if self.previous_observed is not None and len(self.history) > 1
+            else None
+        )
+        if applied_action is not None:
+            self._advance_12_step_hindcasts(applied_action, observed)
+        super()._learn(observed)
 
     def _rollout_free_drift_12(
         self,
         temp: np.ndarray,
         outside: np.ndarray,
         hour: float,
+        now: bool = True,
+        soon: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Pure NumPy/Python 12-step rollout assuming HVAC is off."""
         t_sim = temp.copy()
-        t_min = temp.copy()
-        t_max = temp.copy()
+        t_min = np.full_like(temp, np.inf)
+        t_max = np.full_like(temp, -np.inf)
         for step in range(1, self.LOOKAHEAD_STEPS + 1):
             future_hour = (hour + step / 12.0) % 24.0
             mode_k = self.start_hour <= future_hour < self.end_hour
             drift_k = self._free_drift(t_sim, outside, mode_k, observer_mode=False)
             drift_k = np.where(np.isfinite(drift_k), np.clip(drift_k, -2.5, 2.5), 0.0)
             t_sim = np.clip(t_sim + drift_k, 250.0, 330.0)
-            t_min = np.minimum(t_min, t_sim)
-            t_max = np.maximum(t_max, t_sim)
+            collect_step = mode_k
+            if not now and soon:
+                collect_step = future_hour >= self.start_hour and mode_k
+            if collect_step:
+                t_min = np.minimum(t_min, t_sim)
+                t_max = np.maximum(t_max, t_sim)
         return t_sim, t_min, t_max
 
     def _band(self, obs: np.ndarray, temp: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
         low, high, now = super()._band(obs, temp)
         self.lookahead_active_last_step = False
 
-        if self.is_confirmed_empty:
+        observed = self._zone_temperatures(obs)
+        if self.history:
+            self._start_12_step_hindcast(observed)
+
+        soon = (
+            bool(obs[self.comfort_soon_index] > 0.5)
+            if self.comfort_soon_index is not None
+            else now
+        )
+        if self.is_confirmed_empty or not (now or soon):
             return low, high, now
 
         outside_ahu = np.array(
@@ -363,43 +455,52 @@ class V28Lookahead(V28Reactive):
         )
         outside = outside_ahu[self.zone_ahu]
 
+        hour = self._hour(obs)
+        _, t_min_12, t_max_12 = self._rollout_free_drift_12(
+            temp, outside, hour, now=now, soon=soon
+        )
+
         if not self._lookahead_trusted(temp, outside):
             # Safe fallback: keep exact V28Reactive comfort bounds.
             return low, high, now
 
-        hour = self._hour(obs)
-        soon = (
-            bool(obs[self.comfort_soon_index] > 0.5)
-            if self.comfort_soon_index is not None
-            else now
+        self.lookahead_active_last_step = True
+        trust_weight = float(
+            np.clip(
+                1.0 - self.forecast_12_error / self.ERROR_TRUST_THRESHOLD_K,
+                0.0,
+                1.0,
+            )
         )
-        t_end, t_min_12, t_max_12 = self._rollout_free_drift_12(temp, outside, hour)
+        band_width = np.maximum(high - low, 0.0)
 
-        # Extend proactive planning into occupied hours as well as comfort_mode_soon.
-        if now or soon:
-            self.lookahead_active_last_step = True
-            trust_weight = np.clip(
-                1.0 - self.model_error / self.ERROR_TRUST_THRESHOLD_K, 0.15, 1.0
-            )
-            band_width = np.maximum(high - low, 0.0)
-
-            # Pre-cooling: if zone drifts toward or above upper comfort bound and
-            # outdoor air is cooler than indoor air (or thermal mass heats up),
-            # shift upper bound slightly lower to capture cheap/economizer cooling early.
-            overheat_risk = np.maximum(t_max_12 - (high - 0.15), 0.0)
-            cool_outside_bonus = np.where(outside < temp - 0.5, 1.0, 0.45)
-            precool_shift = np.minimum(
+        overheat_risk = np.maximum(t_max_12 - (high - 0.15), 0.0)
+        cool_outside = outside < temp - 1.5
+        precool_shift = np.where(
+            cool_outside,
+            np.minimum(
                 0.25 * band_width,
-                trust_weight * cool_outside_bonus * np.clip(0.35 * overheat_risk, 0.0, self.MAX_PRECOOL_SHIFT_K),
-            )
-            high = np.maximum(low + 0.15, high - precool_shift)
+                trust_weight
+                * np.clip(
+                    0.35 * overheat_risk,
+                    0.0,
+                    self.MAX_PRECOOL_SHIFT_K,
+                ),
+            ),
+            0.0,
+        )
+        high = np.maximum(low + 0.15, high - precool_shift)
 
-            # Early charging: if free-drift drops toward or below lower bound
-            # over the next hour, gently lift lower bound to pre-charge smoothly.
+        if now and self.last_valve_max > 0.75:
             undercool_risk = np.maximum((low + 0.15) - t_min_12, 0.0)
             preheat_shift = np.minimum(
                 0.25 * band_width,
-                trust_weight * np.clip(0.35 * undercool_risk, 0.0, self.MAX_PREHEAT_SHIFT_K),
+                trust_weight
+                * np.clip(
+                    0.35 * undercool_risk,
+                    0.0,
+                    self.MAX_PREHEAT_SHIFT_K,
+                ),
             )
             low = np.minimum(high - 0.15, low + preheat_shift)
 
@@ -443,6 +544,14 @@ class MultiTeacherOracle:
         self.step_count += 1
 
         chosen_action = act_lookahead if chosen_key == "lookahead" else act_reactive
+        winner = self.lookahead if chosen_key == "lookahead" else self.reactive
+        loser = self.reactive if chosen_key == "lookahead" else self.lookahead
+        if winner.history and loser.history:
+            src_hist = winner.history[-1]
+            loser.history[-1] = {
+                key: value.copy() if isinstance(value, np.ndarray) else value
+                for key, value in src_hist.items()
+            }
         info = {
             "selected_teacher": chosen_key,
             "lookahead_active": bool(self.lookahead.lookahead_active_last_step),
