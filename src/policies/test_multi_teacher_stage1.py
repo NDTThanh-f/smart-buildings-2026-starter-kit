@@ -293,10 +293,7 @@ def test_lookahead_hindcast_uses_transition_aligned_history_action(monkeypatch):
     meta = _dummy_metadata()
     policy = V28Lookahead(meta)
     policy.previous_observed = np.array([295.0, 295.5])
-    actions = [
-        {"conductance": np.array([float(i), float(i)])}
-        for i in range(3)
-    ]
+    actions = [{"conductance": np.array([float(i), float(i)])} for i in range(3)]
     policy.history.extend(actions)
     selected = []
     monkeypatch.setattr(
@@ -327,6 +324,21 @@ def test_lookahead_precool_requires_cool_outside_and_preheat_requires_saturated_
     _, reference_high, _ = hot_reference._band(obs_hot_outside, temp)
     assert np.allclose(hot_high, reference_high)
 
+    marginal_outside_policy = V28Lookahead(meta)
+    marginal_outside_policy.step_count = 40
+    marginal_outside_policy.forecast_12_error = 0.0
+    marginal_outside_policy._free_drift = lambda t, outside, mode, observer_mode: (
+        np.ones_like(t)
+    )
+    marginal_obs = _dummy_obs(meta, outside=293.25)
+    marginal_temp = np.array([295.0, 295.0])
+    _, marginal_high, _ = marginal_outside_policy._band(marginal_obs, marginal_temp)
+    marginal_reference = V28Reactive(meta)
+    _, marginal_reference_high, _ = marginal_reference._band(
+        marginal_obs, marginal_temp
+    )
+    assert np.allclose(marginal_high, marginal_reference_high)
+
     cool_policy = V28Lookahead(meta)
     cool_policy.step_count = 40
     cool_policy.forecast_12_error = 0.0
@@ -345,23 +357,29 @@ def test_lookahead_precool_requires_cool_outside_and_preheat_requires_saturated_
     preopen_policy.forecast_12_error = 0.0
     preopen_policy.last_valve_max = 1.0
     preopen_policy.slow_temperature = temp.copy()
-    preopen_policy._free_drift = lambda t, outside, mode, observer_mode: -np.ones_like(t)
+    preopen_policy._free_drift = lambda t, outside, mode, observer_mode: (
+        -np.ones_like(t)
+    )
     preopen_low, _, _ = preopen_policy._band(preopen_obs, temp)
     preopen_reference = V28Reactive(meta)
     preopen_reference.slow_temperature = temp.copy()
     reference_low, _, _ = preopen_reference._band(preopen_obs, temp)
-    assert np.allclose(preopen_low, reference_low)
+    assert np.all(preopen_low > reference_low)
 
     occupied_policy = V28Lookahead(meta)
     occupied_policy.step_count = 40
     occupied_policy.forecast_12_error = 0.0
-    occupied_policy._free_drift = lambda t, outside, mode, observer_mode: -np.ones_like(t)
+    occupied_policy._free_drift = lambda t, outside, mode, observer_mode: (
+        -np.ones_like(t)
+    )
     no_valve_low, _, _ = occupied_policy._band(obs_hot_outside, temp)
     occupied_policy = V28Lookahead(meta)
     occupied_policy.step_count = 40
     occupied_policy.forecast_12_error = 0.0
     occupied_policy.last_valve_max = 0.9
-    occupied_policy._free_drift = lambda t, outside, mode, observer_mode: -np.ones_like(t)
+    occupied_policy._free_drift = lambda t, outside, mode, observer_mode: (
+        -np.ones_like(t)
+    )
     saturated_valve_low, _, _ = occupied_policy._band(obs_hot_outside, temp)
     assert np.all(saturated_valve_low > no_valve_low)
 
@@ -372,7 +390,11 @@ def test_oracle_copies_selected_teacher_history_without_sharing_arrays():
     obs = _dummy_obs(meta)
 
     _, info = oracle.get_action_with_info(obs)
-    winner = oracle.reactive if info["selected_teacher"] == "reactive" else oracle.lookahead
+    assert np.isfinite(info["reactive_projected_cost"])
+    assert np.isfinite(info["lookahead_projected_cost"])
+    winner = (
+        oracle.reactive if info["selected_teacher"] == "reactive" else oracle.lookahead
+    )
     loser = oracle.lookahead if winner is oracle.reactive else oracle.reactive
 
     for key, value in winner.history[-1].items():
@@ -385,6 +407,53 @@ def test_oracle_copies_selected_teacher_history_without_sharing_arrays():
     assert np.array_equal(winner.history[-1]["reheat"], original)
 
 
+def test_oracle_requires_three_percent_projected_cost_improvement(monkeypatch):
+    oracle = MultiTeacherOracle(_dummy_metadata())
+    oracle.lookahead.is_confirmed_empty = False
+    oracle.lookahead.lookahead_active_last_step = True
+    oracle.lookahead.last_forecast_error_k = 0.0
+    reactive_action = {"continuous_action": np.zeros(9), "discrete_action": np.ones(2)}
+    lookahead_action = {"continuous_action": np.zeros(9), "discrete_action": np.ones(2)}
+
+    def projected_cost(_obs, _action, teacher):
+        return 100.0 if teacher is oracle.reactive else 96.0
+
+    monkeypatch.setattr(oracle, "_projected_action_cost", projected_cost)
+    chosen, reactive_cost, lookahead_cost = oracle.select_teacher(
+        _dummy_obs(_dummy_metadata()),
+        act_reactive=reactive_action,
+        act_lookahead=lookahead_action,
+    )
+    assert chosen == "lookahead"
+    assert reactive_cost == 100.0
+    assert lookahead_cost == 96.0
+
+    monkeypatch.setattr(
+        oracle,
+        "_projected_action_cost",
+        lambda _obs, _action, teacher: 100.0 if teacher is oracle.reactive else 97.0,
+    )
+    chosen, _, _ = oracle.select_teacher(
+        _dummy_obs(_dummy_metadata()),
+        act_reactive=reactive_action,
+        act_lookahead=lookahead_action,
+    )
+    assert chosen == "reactive"
+
+
+def test_projected_action_cost_proxy_is_finite():
+    meta = _dummy_metadata()
+    obs = _dummy_obs(meta)
+    oracle = MultiTeacherOracle(meta)
+    action = oracle.reactive.get_action(obs)
+
+    proxies = oracle._decoded_action_proxy(obs, action, oracle.reactive)
+    cost = oracle._projected_action_cost(obs, action, oracle.reactive)
+
+    assert all(np.isfinite(value) and value >= 0.0 for value in proxies)
+    assert np.isfinite(cost) and cost >= 0.0
+
+
 def test_audit_overlap_and_weather_pairings():
     train_ids = [f"building_{s:04d}" for s in range(500, 560)]
     assert audit_training_buildings(train_ids) == 0
@@ -392,8 +461,14 @@ def test_audit_overlap_and_weather_pairings():
     with pytest.raises(AssertionError):
         audit_training_buildings(train_ids + [next(iter(VAL_BUILDING_IDS))])
 
-    presets = [f"{st}_{i}" for i in (1, 2) for st in ("atlanta", "denver", "fairbanks", "phoenix", "singapore")]
-    pairs = select_weather_pairings(train_ids, weather_presets=presets, weathers_per_building=1)
+    presets = [
+        f"{st}_{i}"
+        for i in (1, 2)
+        for st in ("atlanta", "denver", "fairbanks", "phoenix", "singapore")
+    ]
+    pairs = select_weather_pairings(
+        train_ids, weather_presets=presets, weathers_per_building=1
+    )
     assert len(pairs) == 60
     assert len({b for b, _ in pairs}) == 60
 

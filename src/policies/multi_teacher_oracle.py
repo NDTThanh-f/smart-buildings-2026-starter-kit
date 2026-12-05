@@ -82,7 +82,8 @@ class V28Reactive(ApexZeroRegretV28):
             app = self.history[-2]
             feat_old = self._features(old, app["outside"], app["mode"], app["slow"])
             ref_drift = (
-                np.einsum("ij,ij->i", self.ref_theta[:, :5], feat_old) + self.ref_residual
+                np.einsum("ij,ij->i", self.ref_theta[:, :5], feat_old)
+                + self.ref_residual
             )
             ref_g = self.ref_theta[:, 5] / 1000.0
             ref_pred = (
@@ -99,7 +100,9 @@ class V28Reactive(ApexZeroRegretV28):
             lam_ref = self._adaptive_forgetting(ref_err, prev_ref_err)
             self.reactive_forgetting = lam_ref
 
-            power = (app["conductance"] * (app["supply"] - observed) + app["reheat"]) / 1000.0
+            power = (
+                app["conductance"] * (app["supply"] - observed) + app["reheat"]
+            ) / 1000.0
             x_ref = np.column_stack((feat_old, power))
             valid_ref = (
                 np.isfinite(x_ref).all(axis=1)
@@ -108,21 +111,29 @@ class V28Reactive(ApexZeroRegretV28):
             )
             if np.any(valid_ref):
                 lo = np.zeros_like(self.ref_theta)
-                hi = np.ones_like(self.ref_theta) * np.array([2.0, 5.0, 2.0, 2.0, 2.0, 1.0])
+                hi = np.ones_like(self.ref_theta) * np.array(
+                    [2.0, 5.0, 2.0, 2.0, 2.0, 1.0]
+                )
                 lo[:, 0] = -2.0
                 lo[:, 5] = 0.5 * self.ref_prior
                 hi[:, 5] = 1.5 * self.ref_prior
-                self.ref_theta[valid_ref], self.ref_cov[valid_ref] = self._bounded_rls_adaptive(
-                    self.ref_theta[valid_ref],
-                    self.ref_cov[valid_ref],
-                    x_ref[valid_ref],
-                    cur_delta[valid_ref] - self.ref_residual[valid_ref],
-                    lo[valid_ref],
-                    hi[valid_ref],
-                    lam_ref[valid_ref],
+                self.ref_theta[valid_ref], self.ref_cov[valid_ref] = (
+                    self._bounded_rls_adaptive(
+                        self.ref_theta[valid_ref],
+                        self.ref_cov[valid_ref],
+                        x_ref[valid_ref],
+                        cur_delta[valid_ref] - self.ref_residual[valid_ref],
+                        lo[valid_ref],
+                        hi[valid_ref],
+                        lam_ref[valid_ref],
+                    )
                 )
-            rem_ref = np.clip(cur_delta - np.einsum("ni,ni->n", self.ref_theta, x_ref), -5.0, 5.0)
-            self.ref_residual = np.clip(0.65 * self.ref_residual + 0.35 * rem_ref, -5.0, 5.0)
+            rem_ref = np.clip(
+                cur_delta - np.einsum("ni,ni->n", self.ref_theta, x_ref), -5.0, 5.0
+            )
+            self.ref_residual = np.clip(
+                0.65 * self.ref_residual + 0.35 * rem_ref, -5.0, 5.0
+            )
             self.ref_error = 0.94 * prev_ref_err + 0.06 * ref_err
 
             prev = self.history[-3] if len(self.history) > 2 else None
@@ -131,10 +142,14 @@ class V28Reactive(ApexZeroRegretV28):
                 if prev is not None
                 else np.zeros(self.n_zones)
             )
-            before = self._arx_features(old, app["outside"], app["mode"], self.arx_prev_delta, prev_p)
+            before = self._arx_features(
+                old, app["outside"], app["mode"], self.arx_prev_delta, prev_p
+            )
             mult = 1.0 + self.arx_theta[:, 1] / 20.0
             arx_g = self.arx_theta[:, 5] / 1000.0
-            arx_drift = np.einsum("ij,ij->i", self.arx_theta[:, :5], before) + self.arx_residual
+            arx_drift = (
+                np.einsum("ij,ij->i", self.arx_theta[:, :5], before) + self.arx_residual
+            )
             arx_pred = (
                 mult * old
                 + arx_drift
@@ -170,7 +185,9 @@ class V28Reactive(ApexZeroRegretV28):
                 innov = np.clip(
                     cur_delta[valid_arx]
                     - self.arx_residual[valid_arx]
-                    - np.einsum("ij,ij->i", self.arx_theta[valid_arx], x_arx[valid_arx]),
+                    - np.einsum(
+                        "ij,ij->i", self.arx_theta[valid_arx], x_arx[valid_arx]
+                    ),
                     -2.0,
                     2.0,
                 )
@@ -178,15 +195,22 @@ class V28Reactive(ApexZeroRegretV28):
                 lo = np.zeros_like(prop)
                 hi = np.ones_like(prop) * np.array([2.0, 10.0, 0.99, 0.0, 2.0, 1.0])
                 lo[:, 0], lo[:, 3] = -2.0, -4.0
-                lo[:, 5], hi[:, 5] = 0.25 * self.arx_prior[valid_arx], 4.0 * self.arx_prior[valid_arx]
+                lo[:, 5], hi[:, 5] = (
+                    0.25 * self.arx_prior[valid_arx],
+                    4.0 * self.arx_prior[valid_arx],
+                )
                 prop = np.clip(prop, lo, hi)
                 prop[:, 3] = np.maximum(prop[:, 3], -0.99 * prop[:, 5])
                 self.arx_theta[valid_arx] = prop
                 upd = (cov - np.einsum("ni,nj->nij", kg, px)) / f_arx[:, None, None]
                 self.arx_cov[valid_arx] = 0.5 * (upd + upd.transpose(0, 2, 1))
-            rem_arx = np.clip(cur_delta - np.einsum("ij,ij->i", self.arx_theta, x_arx), -5.0, 5.0)
+            rem_arx = np.clip(
+                cur_delta - np.einsum("ij,ij->i", self.arx_theta, x_arx), -5.0, 5.0
+            )
             rem_arx = np.where(np.isfinite(rem_arx), rem_arx, self.arx_residual)
-            self.arx_residual = np.clip(0.65 * self.arx_residual + 0.35 * rem_arx, -5.0, 5.0)
+            self.arx_residual = np.clip(
+                0.65 * self.arx_residual + 0.35 * rem_arx, -5.0, 5.0
+            )
 
         self.arx_observed = observed.copy()
         self.arx_prev_delta = cur_delta.copy()
@@ -273,7 +297,9 @@ class V28Reactive(ApexZeroRegretV28):
         # Track actual decoded valve opening for next step's 88% discharge cutoff.
         v_lim = self._normalization_limits("reheat_valve_percentage_command", 0.0, 1.0)
         if self.valve_indices.size:
-            valves_dec = np.clip(self._decode_action(continuous[self.valve_indices], v_lim), 0.0, 1.0)
+            valves_dec = np.clip(
+                self._decode_action(continuous[self.valve_indices], v_lim), 0.0, 1.0
+            )
             self.last_valve_max = float(np.max(valves_dec))
         else:
             self.last_valve_max = 0.0
@@ -295,9 +321,9 @@ class V28Reactive(ApexZeroRegretV28):
             self.last_valve_max = 0.0
 
         return {
-            "continuous_action": np.clip(np.nan_to_num(continuous, nan=-1.0), -1.0, 1.0).astype(
-                np.float32
-            ),
+            "continuous_action": np.clip(
+                np.nan_to_num(continuous, nan=-1.0), -1.0, 1.0
+            ).astype(np.float32),
             "discrete_action": np.clip(discrete, 0, 1).astype(np.int32),
         }
 
@@ -309,8 +335,8 @@ class V28Lookahead(V28Reactive):
 
     LOOKAHEAD_STEPS = 12
     ERROR_TRUST_THRESHOLD_K = 0.12
-    MAX_PRECOOL_SHIFT_K = 0.15
-    MAX_PREHEAT_SHIFT_K = 0.10
+    MAX_PRECOOL_SHIFT_K = 0.35
+    MAX_PREHEAT_SHIFT_K = 0.15
 
     def reset(self) -> None:
         super().reset()
@@ -370,10 +396,7 @@ class V28Lookahead(V28Reactive):
                 hindcast["predicted"]
                 + drift
                 + gain
-                * (
-                    conductance * applied_action["supply"]
-                    + applied_action["reheat"]
-                )
+                * (conductance * applied_action["supply"] + applied_action["reheat"])
             ) / (1.0 + gain * conductance)
             hindcast["predicted"] = predicted
             hindcast["elapsed"] += 1
@@ -431,7 +454,9 @@ class V28Lookahead(V28Reactive):
                 t_max = np.maximum(t_max, t_sim)
         return t_sim, t_min, t_max
 
-    def _band(self, obs: np.ndarray, temp: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    def _band(
+        self, obs: np.ndarray, temp: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, bool]:
         low, high, now = super()._band(obs, temp)
         self.lookahead_active_last_step = False
 
@@ -475,7 +500,7 @@ class V28Lookahead(V28Reactive):
         band_width = np.maximum(high - low, 0.0)
 
         overheat_risk = np.maximum(t_max_12 - (high - 0.15), 0.0)
-        cool_outside = outside < temp - 1.5
+        cool_outside = outside < temp - 2.0
         precool_shift = np.where(
             cool_outside,
             np.minimum(
@@ -491,7 +516,10 @@ class V28Lookahead(V28Reactive):
         )
         high = np.maximum(low + 0.15, high - precool_shift)
 
-        if now and self.last_valve_max > 0.75:
+        hour = self._hour(obs)
+        rem = (self.start_hour - hour) % 24.0
+        soon_preheat_window = bool(soon and 1e-6 < rem <= 1.0 + 1e-6)
+        if (now or soon_preheat_window) and self.last_valve_max > 0.75:
             undercool_risk = np.maximum((low + 0.15) - t_min_12, 0.0)
             preheat_shift = np.minimum(
                 0.25 * band_width,
@@ -523,22 +551,143 @@ class MultiTeacherOracle:
         self.last_selected_teacher = "reactive"
         self.selection_counts = {"reactive": 0, "lookahead": 0}
 
-    def select_teacher(self, obs: np.ndarray) -> str:
-        """Strictly causal regime selector (never uses future rewards)."""
-        if self.lookahead.is_confirmed_empty:
-            return "reactive"
-        if not self.lookahead.lookahead_active_last_step:
-            return "reactive"
-        if self.lookahead.last_forecast_error_k > self.lookahead.ERROR_TRUST_THRESHOLD_K:
-            return "reactive"
-        return "lookahead"
+    def _decoded_action_proxy(
+        self,
+        obs: np.ndarray,
+        action: Mapping[str, np.ndarray],
+        teacher: V28Reactive,
+    ) -> tuple[float, float, float]:
+        """Decode AHU actions to simple fan, reheat, and pressure proxies."""
+        continuous = np.asarray(action["continuous_action"], dtype=float)
+        discrete = np.asarray(action["discrete_action"], dtype=int)
+        reheat_proxy = 0.0
+        fan_proxy = 0.0
 
-    def get_action_with_info(self, obs: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        for ahu_index, group in enumerate(teacher.groups):
+            if not group.size:
+                continue
+            if ahu_index < len(discrete) and discrete[ahu_index] == 0:
+                continue
+
+            damper_limits = teacher._normalization_limits(
+                "supply_air_damper_percentage_command", 0.0, 1.0
+            )
+            valve_limits = teacher._normalization_limits(
+                "reheat_valve_percentage_command", 0.0, 1.0
+            )
+            for zone_index in group:
+                damper = float(
+                    teacher._decode_action(
+                        continuous[teacher.damper_indices[zone_index]],
+                        damper_limits,
+                    )
+                )
+                valve = float(
+                    teacher._decode_action(
+                        continuous[teacher.valve_indices[zone_index]],
+                        valve_limits,
+                    )
+                )
+                fan_proxy += abs(damper)
+                reheat_proxy += abs(valve)
+
+        pressure_proxy = (
+            float(np.mean(np.abs(continuous[teacher.pressure_indices])))
+            if "discrete_action" in action and len(teacher.pressure_indices)
+            else 0.0
+        )
+        return fan_proxy, reheat_proxy, pressure_proxy
+
+    def _projected_action_cost(
+        self,
+        obs: np.ndarray,
+        action: Mapping[str, np.ndarray],
+        teacher: V28Reactive,
+    ) -> float:
+        """Estimate 12-step comfort, energy, and carbon proxy cost causally."""
+        temp = np.asarray(teacher._zone_temperatures(obs), dtype=float)
+        low, high, _ = ApexZeroRegretV28._band(teacher, obs, temp)
+        outside_ahu = np.array(
+            [
+                teacher._temperature(
+                    obs, index, "outside_air_temperature_sensor", 290.0
+                )
+                for index in teacher.outside_obs
+            ]
+        )
+        outside = outside_ahu[teacher.zone_ahu]
+        fan_proxy, reheat_proxy, pressure_proxy = self._decoded_action_proxy(
+            obs, action, teacher
+        )
+        response = teacher.theta[:, 5] / 1000.0
+        projected_temp = temp.copy()
+        violation = 0.0
+        hour = teacher._hour(obs)
+
+        for _ in range(12):
+            hour = (hour + 1.0 / 12.0) % 24.0
+            occupied = teacher.start_hour <= hour < teacher.end_hour
+            drift = teacher._free_drift(
+                projected_temp, outside, occupied, observer_mode=False
+            )
+            drift = np.where(np.isfinite(drift), np.clip(drift, -2.5, 2.5), 0.0)
+            action_lift = reheat_proxy * 0.001
+            projected_temp = np.clip(
+                (projected_temp + drift + response * action_lift)
+                / (1.0 + response * fan_proxy * 1e-4),
+                250.0,
+                330.0,
+            )
+            violation += float(
+                np.sum(
+                    np.maximum(low - projected_temp, 0.0) ** 2
+                    + np.maximum(projected_temp - high, 0.0) ** 2
+                )
+            )
+
+        mean_violation = violation / 12.0
+        mean_energy = (fan_proxy + reheat_proxy + pressure_proxy) / max(
+            1.0, teacher.n_zones
+        )
+        carbon_proxy = mean_energy
+        return float(0.60 * mean_violation + 0.20 * mean_energy + 0.20 * carbon_proxy)
+
+    def select_teacher(
+        self,
+        obs: np.ndarray,
+        act_reactive: Mapping[str, np.ndarray] | None = None,
+        act_lookahead: Mapping[str, np.ndarray] | None = None,
+    ) -> tuple[str, float, float]:
+        """Select Lookahead only when its projected cost is at least 3% lower."""
+        if self.lookahead.is_confirmed_empty:
+            return "reactive", 0.0, 0.0
+        if not self.lookahead.lookahead_active_last_step:
+            return "reactive", 0.0, 0.0
+        if (
+            self.lookahead.last_forecast_error_k
+            > self.lookahead.ERROR_TRUST_THRESHOLD_K
+        ):
+            return "reactive", 0.0, 0.0
+        if act_reactive is None or act_lookahead is None:
+            return "lookahead", 0.0, 0.0
+
+        reactive_cost = self._projected_action_cost(obs, act_reactive, self.reactive)
+        lookahead_cost = self._projected_action_cost(obs, act_lookahead, self.lookahead)
+        chosen = "lookahead" if lookahead_cost < reactive_cost * 0.97 else "reactive"
+        return chosen, reactive_cost, lookahead_cost
+
+    def get_action_with_info(
+        self, obs: np.ndarray
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         """Step both independent teachers and return selected action + causal diagnostics."""
         act_reactive = self.reactive.get_action(obs)
         act_lookahead = self.lookahead.get_action(obs)
 
-        chosen_key = self.select_teacher(obs)
+        chosen_key, reactive_cost, lookahead_cost = self.select_teacher(
+            obs,
+            act_reactive=act_reactive,
+            act_lookahead=act_lookahead,
+        )
         self.last_selected_teacher = chosen_key
         self.selection_counts[chosen_key] += 1
         self.step_count += 1
@@ -558,6 +707,8 @@ class MultiTeacherOracle:
             "lookahead_error_k": float(self.lookahead.last_forecast_error_k),
             "reactive_action": act_reactive,
             "lookahead_action": act_lookahead,
+            "reactive_projected_cost": float(reactive_cost),
+            "lookahead_projected_cost": float(lookahead_cost),
         }
         return chosen_action, info
 
