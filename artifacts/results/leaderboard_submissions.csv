@@ -1,2 +1,5 @@
 submission_id,run_id,proxy_score_6,val_score_30,public_lb_score
 sub01,pid_water_smoke_20261130_2226,,,0.07414
+sub02,,,,0.00989
+sub03,,,,0.01006
+sub03-2,,,,0.00990
