@@ -391,6 +391,60 @@ def write_shard_csv(
     return shard_path
 
 
+def write_shard_manifest(
+    rows: list[dict[str, Any]],
+    shard_path: Path,
+    *,
+    owner: str,
+    session_id: str,
+    shard_index: int,
+    total_shards: int,
+    run_id: str,
+    split_type: str,
+    overwrite: bool = False,
+) -> Path:
+    """Write Shard Manifest JSON beside the benchmark CSV."""
+    manifest_path = shard_path.with_suffix(".json")
+    if manifest_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Shard manifest already exists: {manifest_path}. "
+            "Use --overwrite-shard to replace the shard and manifest."
+        )
+    policies = sorted({str(row["policy_id"]) for row in rows})
+    scenario_ids = sorted({str(row["scenario_id"]) for row in rows})
+    payload = {
+        "kind": "benchmark_shard",
+        "run_id": run_id,
+        "owner": owner,
+        "session_id": session_id,
+        "shard_index": shard_index,
+        "total_shards": total_shards,
+        "split": split_type,
+        "policies": policies,
+        "scenario_ids": scenario_ids,
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=manifest_path.parent,
+            prefix=f".{manifest_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output_file:
+            temporary_path = Path(output_file.name)
+            json.dump(payload, output_file, indent=2)
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        os.replace(temporary_path, manifest_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return manifest_path
+
+
 def upsert_per_scenario_results(
     shard_paths: list[Path],
     results_csv: Path = DEFAULT_RESULTS_CSV,
@@ -433,6 +487,79 @@ def upsert_per_scenario_results(
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
     return combined
+
+
+def validate_benchmark_shards(
+    shard_paths: list[Path],
+    *,
+    run_id: str,
+    split_type: str,
+    total_shards: int,
+) -> None:
+    """Validate benchmark shard metadata and scenario coverage before merge."""
+    indices: list[int] = []
+    all_rows: list[pd.DataFrame] = []
+    seen_sessions: set[str] = set()
+    for shard_path in shard_paths:
+        match = re.search(r"_s(\d+)of(\d+)\.csv$", shard_path.name)
+        if not match:
+            raise RuntimeError(f"Shard filename lacks s<index>of<total> suffix: {shard_path}")
+        shard_index, shard_total = (int(match.group(1)), int(match.group(2)))
+        if shard_total != total_shards:
+            raise RuntimeError(
+                f"Shard {shard_path.name} has total={shard_total}, expected {total_shards}"
+            )
+        indices.append(shard_index)
+
+        frame = pd.read_csv(shard_path)
+        all_rows.append(frame)
+        if not frame.empty:
+            if set(frame["run_id"].astype(str)) != {run_id}:
+                raise RuntimeError(f"Shard {shard_path.name} contains mixed or wrong run_id")
+            if set(frame["split_type"].astype(str)) != {split_type}:
+                raise RuntimeError(f"Shard {shard_path.name} contains wrong split_type")
+
+        manifest_path = shard_path.with_suffix(".json")
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("run_id") != run_id:
+                raise RuntimeError(f"Shard manifest run_id mismatch: {manifest_path}")
+            if manifest.get("total_shards") != total_shards:
+                raise RuntimeError(f"Shard manifest total_shards mismatch: {manifest_path}")
+            if manifest.get("shard_index") != shard_index:
+                raise RuntimeError(f"Shard manifest shard_index mismatch: {manifest_path}")
+            if manifest.get("split") != split_type:
+                raise RuntimeError(f"Shard manifest split mismatch: {manifest_path}")
+            session_id = str(manifest.get("session_id", ""))
+            if not session_id:
+                raise RuntimeError(f"Shard manifest missing session_id: {manifest_path}")
+            if session_id in seen_sessions:
+                raise RuntimeError(f"Duplicate session_id in benchmark shards: {session_id}")
+            seen_sessions.add(session_id)
+
+    combined = pd.concat(all_rows, ignore_index=True)
+    expected_count = {"proxy_6": 6, "full_30": 30}.get(split_type)
+    if expected_count is not None:
+        unique_scenarios = combined["scenario_id"].nunique()
+        if unique_scenarios != expected_count:
+            raise RuntimeError(
+                f"Incomplete benchmark merge: {unique_scenarios}/{expected_count} "
+                "unique scenarios."
+            )
+        if combined.duplicated(subset=["policy_id", "scenario_id"]).any():
+            raise RuntimeError(
+                "Duplicate (policy_id, scenario_id) rows found across benchmark shards."
+            )
+
+    if len(shard_paths) != total_shards:
+        raise RuntimeError(
+            f"Expected exactly {total_shards} shard CSVs for run_id={run_id}, "
+            f"found {len(shard_paths)}."
+        )
+    if sorted(indices) != list(range(total_shards)):
+        raise RuntimeError(
+            f"Shard indices must be exactly 0..{total_shards - 1}, got {sorted(indices)}"
+        )
 
 
 def summarize_and_verify(
@@ -607,6 +734,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite manifest if exists.",
     )
+    ap.add_argument(
+        "--shards-dir",
+        type=Path,
+        default=None,
+        help="Directory containing benchmark shard CSVs (default: data).",
+    )
+    ap.add_argument(
+        "--output-csv",
+        type=Path,
+        default=None,
+        help="Merged per-scenario output CSV (default: artifacts/results/per_scenario_results.csv).",
+    )
     return ap
 
 
@@ -614,6 +753,15 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
     args = build_arg_parser().parse_args(argv)
     timer = RunTimer()
+    if args.merge_only and args.total_shards == 1:
+        merge_shards_dir = args.shards_dir if args.shards_dir is not None else DEFAULT_SHARDS_DIR
+        shard_totals = set()
+        for candidate in merge_shards_dir.glob(f"shard_{args.run_id}_*.csv"):
+            match = re.search(r"_s\d+of(\d+)\.csv$", candidate.name)
+            if match:
+                shard_totals.add(int(match.group(1)))
+        if len(shard_totals) == 1:
+            args.total_shards = next(iter(shard_totals))
 
     num_steps = (
         args.steps
@@ -621,12 +769,19 @@ def main(argv: list[str] | None = None) -> int:
         else (288 if args.split == "smoke" else 8640)
     )
     session_id = args.session_id or f"s{args.shard_index}"
+    shards_dir = args.shards_dir if args.shards_dir is not None else DEFAULT_SHARDS_DIR
+    output_csv = (
+        args.output_csv
+        if args.output_csv is not None
+        else DEFAULT_RESULTS_CSV
+    )
     shard_path = build_shard_path(
         run_id=args.run_id,
         owner=args.owner,
         session_id=session_id,
         shard_index=args.shard_index,
         total_shards=args.total_shards,
+        shards_dir=shards_dir,
     )
     eval_tree_dir = DEFAULT_EVAL_TREES_DIR / args.run_id
 
@@ -670,12 +825,23 @@ def main(argv: list[str] | None = None) -> int:
         if rows:
             peak_ram_mb = max(float(r.get("peak_ram_mb", 0.0)) for r in rows)
         write_shard_csv(rows, shard_path, overwrite=args.overwrite_shard)
+        write_shard_manifest(
+            rows,
+            shard_path,
+            owner=args.owner,
+            session_id=session_id,
+            shard_index=args.shard_index,
+            total_shards=args.total_shards,
+            run_id=args.run_id,
+            split_type=args.split,
+            overwrite=args.overwrite_shard,
+        )
         print(f"[Benchmark] Wrote shard CSV: {shard_path} ({len(rows)} rows)")
 
     if args.skip_merge:
         return 0
 
-    shard_paths = sorted(DEFAULT_SHARDS_DIR.glob(f"shard_{args.run_id}_*.csv"))
+    shard_paths = sorted(shards_dir.glob(f"shard_{args.run_id}_*.csv"))
     shard_frames = [
         pd.read_csv(path)
         for path in shard_paths
@@ -683,6 +849,12 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if not shard_frames:
         raise RuntimeError(f"No non-empty shard files found for run_id={args.run_id}")
+    validate_benchmark_shards(
+        shard_paths,
+        run_id=args.run_id,
+        split_type=args.split,
+        total_shards=args.total_shards,
+    )
     incoming_df = pd.concat(shard_frames, ignore_index=True)
     incoming_summary = summarize_and_verify(
         incoming_df, run_id=args.run_id, split_type=args.split
@@ -693,8 +865,8 @@ def main(argv: list[str] | None = None) -> int:
             f"No shard results found for requested policies: {sorted(missing_policies)}"
         )
 
-    merged_df = upsert_per_scenario_results(shard_paths, DEFAULT_RESULTS_CSV)
-    print(f"[Benchmark] Upserted shards into {DEFAULT_RESULTS_CSV}")
+    merged_df = upsert_per_scenario_results(shard_paths, output_csv)
+    print(f"[Benchmark] Upserted shards into {output_csv}")
 
     summary_by_policy = summarize_and_verify(
         merged_df, run_id=args.run_id, split_type=args.split
