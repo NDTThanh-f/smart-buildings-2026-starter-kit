@@ -151,7 +151,9 @@ the floor everywhere has to be good in both. ``all_off`` is runnable too, as a
 sense of what an actually-off building costs, but it is not one of the four.
 """
 
+import os
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -179,7 +181,181 @@ class TransferPolicy:
                 8640 times.
             action_spec: The hybrid action spec for this building.
         """
-        self.policy = ApexZeroRegretV28(building_meta_data, action_spec)
+        checkpoint_path = os.environ.get("SMART_BUILDINGS_STUDENT_CHECKPOINT")
+        self.policy = None
+        self.student = None
+        if checkpoint_path:
+            self._load_student(
+                Path(checkpoint_path),
+                building_meta_data,
+                os.environ.get("SMART_BUILDINGS_STUDENT_DEVICE", "cpu"),
+            )
+        else:
+            self.policy = ApexZeroRegretV28(building_meta_data, action_spec)
 
     def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
-        return self.policy.get_action(obs)
+        if self.student is None:
+            if self.policy is None:
+                raise RuntimeError("TransferPolicy has no active policy.")
+            return self.policy.get_action(obs)
+        return self._get_student_action(obs)
+
+    def _load_student(
+        self,
+        checkpoint_path: Path,
+        building_meta_data: Mapping[str, Any],
+        device_name: str,
+    ) -> None:
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"Student checkpoint not found: {checkpoint_path}")
+        import torch
+
+        from src.features.graph_parser import BuildingGraphParser
+        from src.features.history_buffer import HistoryBuffer
+        from src.models.policy_net import StudentPolicyNet
+
+        device = torch.device(device_name)
+        if device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA was requested for TransferPolicy but is unavailable."
+            )
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+        if not isinstance(checkpoint, dict):
+            raise TypeError(f"Invalid student checkpoint: {checkpoint_path}")
+        model_config = checkpoint.get("model_config")
+        feature_spec = checkpoint.get("feature_spec")
+        norm_stats = checkpoint.get("norm_stats")
+        if not isinstance(model_config, dict) or not isinstance(feature_spec, dict):
+            raise TypeError("Student checkpoint is missing model or feature config.")
+        if not isinstance(norm_stats, dict) or not checkpoint.get("run_id"):
+            raise ValueError("Student checkpoint is missing normalization or run_id.")
+        if feature_spec.get("continuous_layout") != "zone_2_then_ahu_3_then_plant_3":
+            raise ValueError("Student checkpoint has an unsupported continuous layout.")
+        if feature_spec.get("discrete_layout") != "ahu_then_pump":
+            raise ValueError("Student checkpoint has an unsupported discrete layout.")
+
+        model = StudentPolicyNet(**model_config)
+        model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        model.to(device)
+        model.eval()
+
+        parser = BuildingGraphParser()
+        graph = parser.parse_metadata(building_meta_data)
+        if len(graph.water_indices) > 2:
+            raise ValueError("Student policy supports at most two water actions.")
+        if len(graph.pressure_indices) not in (
+            len(graph.ahu_ids),
+            len(graph.ahu_ids) + 1,
+        ):
+            raise ValueError(
+                "Student policy supports at most one plant pressure action."
+            )
+        if graph.n_discrete_action not in (
+            len(graph.ahu_ids),
+            len(graph.ahu_ids) + 1,
+        ):
+            raise ValueError(
+                "Student discrete action count must be AHUs plus optional pump."
+            )
+        history_size = int(feature_spec.get("history_size", 0))
+        if history_size <= 0:
+            raise ValueError("Student checkpoint has an invalid history_size.")
+        self.student = {
+            "model": model,
+            "device": device,
+            "parser": parser,
+            "graph": graph,
+            "history": HistoryBuffer(history_size),
+            "norm_stats": norm_stats,
+            "previous_action": None,
+            "run_id": str(checkpoint["run_id"]),
+        }
+
+    def _get_student_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
+        import torch
+
+        student = self.student
+        if student is None:
+            raise RuntimeError("Student policy is not initialized.")
+        parser = student["parser"]
+        graph = student["graph"]
+        encoded = parser.encode_step(obs, student["previous_action"])
+        history = student["history"]
+        history.append(encoded)
+        tensors = history.as_tensors()
+        normalized = {}
+        for name, values in (
+            ("zone", tensors.x_zone),
+            ("ahu", tensors.x_ahu),
+            ("plant", tensors.x_plant),
+        ):
+            stats = student["norm_stats"].get(name)
+            if not isinstance(stats, dict) or "mean" not in stats or "std" not in stats:
+                raise ValueError(f"Student checkpoint is missing {name} normalization.")
+            mean = np.asarray(stats["mean"], dtype=np.float32)
+            std = np.asarray(stats["std"], dtype=np.float32)
+            if mean.shape != (values.shape[-1],) or std.shape != mean.shape:
+                raise ValueError(
+                    f"Student checkpoint has invalid {name} normalization."
+                )
+            if (
+                not np.all(np.isfinite(mean))
+                or not np.all(np.isfinite(std))
+                or np.any(std <= 0.0)
+            ):
+                raise ValueError(f"Student checkpoint has invalid {name} statistics.")
+            normalized[name] = (values - mean) / std
+            normalized[name] = np.where(
+                tensors.time_mask[:, None, None], normalized[name], 0.0
+            )
+        model_inputs = (
+            torch.from_numpy(normalized["zone"]).unsqueeze(0).to(student["device"]),
+            torch.from_numpy(normalized["ahu"]).unsqueeze(0).to(student["device"]),
+            torch.from_numpy(normalized["plant"]).unsqueeze(0).to(student["device"]),
+            torch.from_numpy(tensors.mask).unsqueeze(0).to(student["device"]),
+        )
+        with torch.inference_mode():
+            cont_pred, disc_logits = student["model"](*model_inputs)
+        continuous = cont_pred[0].detach().cpu().numpy()
+        discrete_logits = disc_logits[0].detach().cpu().numpy()
+        zone_count = len(graph.zone_ids)
+        ahu_count = len(graph.ahu_ids)
+        zone_actions = continuous[: zone_count * 2].reshape(zone_count, 2)
+        ahu_start = zone_count * 2
+        ahu_actions = continuous[ahu_start : ahu_start + ahu_count * 3].reshape(
+            ahu_count, 3
+        )
+        plant_actions = continuous[ahu_start + ahu_count * 3 :]
+        if plant_actions.shape != (3,):
+            raise ValueError(
+                "Student continuous output does not match the feature spec."
+            )
+        if not np.all(np.isfinite(continuous)) or not np.all(
+            np.isfinite(discrete_logits)
+        ):
+            raise FloatingPointError("Student produced a non-finite action.")
+
+        continuous_action = np.zeros(graph.n_continuous_action, dtype=np.float32)
+        continuous_action[graph.zone_action_indices] = zone_actions
+        continuous_action[graph.temp_indices] = ahu_actions[:, 0]
+        continuous_action[graph.pressure_indices[:ahu_count]] = ahu_actions[:, 1]
+        continuous_action[graph.recirculation_indices] = ahu_actions[:, 2]
+        continuous_action[graph.water_indices] = plant_actions[
+            : len(graph.water_indices)
+        ]
+        if len(graph.pressure_indices) > ahu_count:
+            continuous_action[graph.pressure_indices[-1]] = plant_actions[2]
+        continuous_action = np.clip(continuous_action, -1.0, 1.0).astype(np.float32)
+
+        discrete_action = np.zeros(graph.n_discrete_action, dtype=np.int32)
+        discrete_action[:ahu_count] = (discrete_logits[:ahu_count] >= 0.0).astype(
+            np.int32
+        )
+        if graph.n_discrete_action > ahu_count:
+            discrete_action[ahu_count] = int(discrete_logits[ahu_count] >= 0.0)
+        action = {
+            "continuous_action": continuous_action,
+            "discrete_action": discrete_action,
+        }
+        student["previous_action"] = action
+        return action
