@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import math
@@ -312,10 +313,76 @@ def compute_normalization(
     return result
 
 
-def collate_batch(
-    samples: list[tuple[EpisodeFeatures, int]],
-    window_size: int,
+@dataclass(frozen=True)
+class _NormalizedEpisode:
+    """Episode with pre-normalized inputs and physics target for fast collation."""
+
+    x_zone: np.ndarray
+    x_ahu: np.ndarray
+    x_plant: np.ndarray
+    next_zone_temp: np.ndarray
+    zone_actions: np.ndarray
+    ahu_actions: np.ndarray
+    plant_actions: np.ndarray
+    plant_action_mask: np.ndarray
+    discrete_actions: np.ndarray
+    discrete_action_mask: np.ndarray
+    steps: int
+
+
+def _pre_normalize_episodes(
+    episodes: list[EpisodeFeatures],
     norm_stats: dict[str, dict[str, list[float]]],
+) -> list[_NormalizedEpisode]:
+    """Normalize episode feature arrays once instead of per sample in collate."""
+    mean = {
+        key: np.asarray(value["mean"], dtype=np.float32)
+        for key, value in norm_stats.items()
+    }
+    std = {
+        key: np.asarray(value["std"], dtype=np.float32)
+        for key, value in norm_stats.items()
+    }
+    normalized: list[_NormalizedEpisode] = []
+    for episode in episodes:
+        next_zone_temp = np.asarray(
+            (episode.x_zone[:, :, 0] - TEMPERATURE_CENTER_K) / TEMPERATURE_SCALE_K,
+            dtype=np.float32,
+        )
+        normalized.append(
+            _NormalizedEpisode(
+                x_zone=_normalize(episode.x_zone, mean["zone"], std["zone"]),
+                x_ahu=_normalize(episode.x_ahu, mean["ahu"], std["ahu"]),
+                x_plant=_normalize(episode.x_plant, mean["plant"], std["plant"]),
+                next_zone_temp=next_zone_temp,
+                zone_actions=episode.zone_actions,
+                ahu_actions=episode.ahu_actions,
+                plant_actions=episode.plant_actions,
+                plant_action_mask=episode.plant_action_mask,
+                discrete_actions=episode.discrete_actions,
+                discrete_action_mask=episode.discrete_action_mask,
+                steps=episode.steps,
+            )
+        )
+    return normalized
+
+
+class _BatchCollator:
+    """Picklable collator for pre-normalized episodes."""
+
+    def __init__(self, window_size: int) -> None:
+        self.window_size = window_size
+
+    def __call__(
+        self, samples: list[tuple[EpisodeFeatures | _NormalizedEpisode, int]]
+    ) -> dict[str, torch.Tensor]:
+        return _assemble_batch(samples, self.window_size)
+
+
+def _assemble_batch(
+    samples: list[tuple[EpisodeFeatures | _NormalizedEpisode, int]],
+    window_size: int,
+    norm_stats: dict[str, dict[str, list[float]]] | None = None,
 ) -> dict[str, torch.Tensor]:
     batch_size = len(samples)
     max_zones = max(episode.x_zone.shape[1] for episode, _ in samples)
@@ -338,14 +405,22 @@ def collate_batch(
     target_discrete_mask = np.zeros_like(target_discrete, dtype=np.bool_)
     next_zone_temp = np.zeros((batch_size, max_zones), dtype=np.float32)
     physics_mask = np.zeros((batch_size, max_zones), dtype=np.bool_)
-    mean = {
-        key: np.asarray(value["mean"], dtype=np.float32)
-        for key, value in norm_stats.items()
-    }
-    std = {
-        key: np.asarray(value["std"], dtype=np.float32)
-        for key, value in norm_stats.items()
-    }
+    mean = (
+        {
+            key: np.asarray(value["mean"], dtype=np.float32)
+            for key, value in norm_stats.items()
+        }
+        if norm_stats is not None
+        else None
+    )
+    std = (
+        {
+            key: np.asarray(value["std"], dtype=np.float32)
+            for key, value in norm_stats.items()
+        }
+        if norm_stats is not None
+        else None
+    )
 
     for batch_index, (episode, step) in enumerate(samples):
         zone_count = episode.x_zone.shape[1]
@@ -357,12 +432,13 @@ def collate_batch(
         ahu_window = episode.x_ahu[first_step : step + 1]
         plant_window = episode.x_plant[first_step : step + 1]
 
-        normalized_zone = _normalize(zone_window, mean["zone"], std["zone"])
-        normalized_ahu = _normalize(ahu_window, mean["ahu"], std["ahu"])
-        normalized_plant = _normalize(plant_window, mean["plant"], std["plant"])
-        x_zone[batch_index, output_start:, :zone_count] = normalized_zone
-        x_ahu[batch_index, output_start:, :ahu_count] = normalized_ahu
-        x_plant[batch_index, output_start:] = normalized_plant
+        if mean is not None and std is not None:
+            zone_window = _normalize(zone_window, mean["zone"], std["zone"])
+            ahu_window = _normalize(ahu_window, mean["ahu"], std["ahu"])
+            plant_window = _normalize(plant_window, mean["plant"], std["plant"])
+        x_zone[batch_index, output_start:, :zone_count] = zone_window
+        x_ahu[batch_index, output_start:, :ahu_count] = ahu_window
+        x_plant[batch_index, output_start:] = plant_window
         mask[batch_index, output_start:, :zone_count] = True
 
         target_zone[batch_index, :zone_count] = episode.zone_actions[step]
@@ -375,10 +451,15 @@ def collate_batch(
         )
 
         if step + 1 < episode.steps:
-            raw_next_temp = episode.x_zone[step + 1, :, 0]
-            next_zone_temp[batch_index, :zone_count] = (
-                raw_next_temp - TEMPERATURE_CENTER_K
-            ) / TEMPERATURE_SCALE_K
+            if isinstance(episode, _NormalizedEpisode):
+                next_zone_temp[batch_index, :zone_count] = episode.next_zone_temp[
+                    step + 1
+                ]
+            else:
+                raw_next_temp = episode.x_zone[step + 1, :, 0]
+                next_zone_temp[batch_index, :zone_count] = (
+                    raw_next_temp - TEMPERATURE_CENTER_K
+                ) / TEMPERATURE_SCALE_K
             physics_mask[batch_index, :zone_count] = True
 
     return {
@@ -395,6 +476,14 @@ def collate_batch(
         "next_zone_temp": torch.from_numpy(next_zone_temp),
         "physics_mask": torch.from_numpy(physics_mask),
     }
+
+
+def collate_batch(
+    samples: list[tuple[EpisodeFeatures, int]],
+    window_size: int,
+    norm_stats: dict[str, dict[str, list[float]]],
+) -> dict[str, torch.Tensor]:
+    return _assemble_batch(samples, window_size, norm_stats=norm_stats)
 
 
 def compute_loss(
@@ -549,21 +638,34 @@ def train(
         episodes, seed=seed, validation_fraction=val_fraction
     )
     norm_stats = compute_normalization(train_episodes)
-    collate = lambda samples: collate_batch(samples, history_size, norm_stats)
-    train_dataset = StepDataset(train_episodes)
+    train_normalized = _pre_normalize_episodes(train_episodes, norm_stats)
+    validation_normalized = _pre_normalize_episodes(validation_episodes, norm_stats)
+    collate = _BatchCollator(history_size)
+    default_workers = min(2, os.cpu_count() or 0) if device.type == "cuda" else 0
+    configured_workers = train_config.get("num_workers")
+    num_workers = (
+        default_workers
+        if configured_workers is None
+        else max(0, int(configured_workers))
+    )
+    loader_kwargs: dict[str, Any] = {
+        "batch_size": batch_size,
+        "collate_fn": collate,
+        "num_workers": num_workers,
+        "pin_memory": device.type == "cuda",
+    }
+    if num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+    train_dataset = StepDataset(train_normalized)
     train_loader = DataLoader(
         train_dataset,
-        batch_size=batch_size,
         shuffle=True,
-        collate_fn=collate,
-        num_workers=0,
+        **loader_kwargs,
     )
     validation_loader = DataLoader(
-        StepDataset(validation_episodes),
-        batch_size=batch_size,
+        StepDataset(validation_normalized),
         shuffle=False,
-        collate_fn=collate,
-        num_workers=0,
+        **loader_kwargs,
     )
 
     model = build_model(config).to(device)
@@ -614,11 +716,16 @@ def train(
             f"Training outputs already exist in {output_dir}; pass --resume-from "
             "or --overwrite."
         )
+    use_amp = bool(train_config.get("use_amp", device.type == "cuda")) and (
+        device.type == "cuda"
+    )
+    scaler = torch.amp.GradScaler("cuda") if use_amp else None
     setup_seconds = time.perf_counter() - setup_started
     print(
         f"[Distill] phase=setup seconds={setup_seconds:.2f} "
         f"train_episodes={len(train_episodes)} "
-        f"validation_episodes={len(validation_episodes)}",
+        f"validation_episodes={len(validation_episodes)} "
+        f"num_workers={num_workers} amp={use_amp}",
         flush=True,
     )
 
@@ -680,6 +787,8 @@ def train(
                 global_step,
                 training=True,
                 gradient_clip=float(train_config.get("gradient_clip", 1.0)),
+                scaler=scaler,
+                use_amp=use_amp,
             )
             train_seconds = time.perf_counter() - train_started
             validation_started = time.perf_counter()
@@ -692,6 +801,7 @@ def train(
                 global_step=global_step,
                 training=False,
                 gradient_clip=0.0,
+                use_amp=use_amp,
             )
             validation_seconds = time.perf_counter() - validation_started
             scheduler.step()
@@ -796,6 +906,8 @@ def _run_epoch(
     global_step: int,
     training: bool,
     gradient_clip: float,
+    scaler: torch.amp.GradScaler | None = None,
+    use_amp: bool = False,
 ) -> tuple[dict[str, float], int, dict[str, float]]:
     model.train(training)
     totals = {"loss": 0.0, "continuous": 0.0, "discrete": 0.0, "physics": 0.0}
@@ -827,15 +939,29 @@ def _run_epoch(
                 if optimizer is None:
                     raise ValueError("An optimizer is required in training mode.")
                 optimizer.zero_grad(set_to_none=True)
-            outputs = model(*_model_inputs(batch))
-            loss, components = compute_loss(outputs, batch, physics_weight)
+            amp_context = (
+                torch.amp.autocast("cuda", dtype=torch.float16)
+                if use_amp and device.type == "cuda"
+                else contextlib.nullcontext()
+            )
+            with amp_context:
+                outputs = model(*_model_inputs(batch))
+                loss, components = compute_loss(outputs, batch, physics_weight)
             if not torch.isfinite(loss):
                 raise FloatingPointError("Non-finite distillation loss.")
             if training:
-                loss.backward()
-                if gradient_clip > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
-                optimizer.step()
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    if gradient_clip > 0:
+                        scaler.unscale_(optimizer)
+                        nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    if gradient_clip > 0:
+                        nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+                    optimizer.step()
                 global_step += 1
             totals["loss"] += float(loss.detach())
             for name, value in components.items():
