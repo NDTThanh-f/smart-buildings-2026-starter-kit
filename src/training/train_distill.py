@@ -11,6 +11,7 @@ import os
 import random
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -535,7 +536,15 @@ def train(
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is not available.")
 
+    data_started = time.perf_counter()
     episodes = load_rollout_archives(dataset_path)
+    data_load_seconds = time.perf_counter() - data_started
+    print(
+        f"[Distill] phase=data_load_encode seconds={data_load_seconds:.2f} "
+        f"episodes={len(episodes)}",
+        flush=True,
+    )
+    setup_started = time.perf_counter()
     train_episodes, validation_episodes = _split_episodes(
         episodes, seed=seed, validation_fraction=val_fraction
     )
@@ -605,7 +614,15 @@ def train(
             f"Training outputs already exist in {output_dir}; pass --resume-from "
             "or --overwrite."
         )
+    setup_seconds = time.perf_counter() - setup_started
+    print(
+        f"[Distill] phase=setup seconds={setup_seconds:.2f} "
+        f"train_episodes={len(train_episodes)} "
+        f"validation_episodes={len(validation_episodes)}",
+        flush=True,
+    )
 
+    gate_started = time.perf_counter()
     overfit_config = train_config.get("overfit_gate", {})
     if not isinstance(overfit_config, dict):
         raise TypeError("training.overfit_gate must be a mapping.")
@@ -628,7 +645,12 @@ def train(
         minimum_improvement=float(overfit_config.get("minimum_improvement", 0.8)),
         device=device,
     )
-    print(f"[Distill] Overfit gate passed: {initial_loss:.6g} -> {final_loss:.6g}")
+    gate_seconds = time.perf_counter() - gate_started
+    print(
+        f"[Distill] Overfit gate passed: {initial_loss:.6g} -> {final_loss:.6g}; "
+        f"phase=overfit_gate seconds={gate_seconds:.2f}",
+        flush=True,
+    )
 
     history_fields = (
         "epoch",
@@ -647,7 +669,9 @@ def train(
         if history_mode == "w":
             writer.writeheader()
         for epoch in range(start_epoch, epochs):
-            train_metrics, global_step = _run_epoch(
+            epoch_started = time.perf_counter()
+            train_started = time.perf_counter()
+            train_metrics, global_step, train_timing = _run_epoch(
                 model,
                 train_loader,
                 optimizer,
@@ -657,7 +681,9 @@ def train(
                 training=True,
                 gradient_clip=float(train_config.get("gradient_clip", 1.0)),
             )
-            validation_metrics, _ = _run_epoch(
+            train_seconds = time.perf_counter() - train_started
+            validation_started = time.perf_counter()
+            validation_metrics, _, validation_timing = _run_epoch(
                 model,
                 validation_loader,
                 optimizer=None,
@@ -667,6 +693,7 @@ def train(
                 training=False,
                 gradient_clip=0.0,
             )
+            validation_seconds = time.perf_counter() - validation_started
             scheduler.step()
             validation_loss = validation_metrics["loss"]
             checkpoint_payload = _checkpoint_payload(
@@ -700,9 +727,20 @@ def train(
             }
             writer.writerow(row)
             history_file.flush()
+            epoch_seconds = time.perf_counter() - epoch_started
             print(
                 f"[Distill] epoch={epoch + 1}/{epochs} "
-                f"train={row['train_loss']:.5f} val={row['validation_loss']:.5f}"
+                f"train={row['train_loss']:.5f} val={row['validation_loss']:.5f} "
+                f"epoch_seconds={epoch_seconds:.2f} "
+                f"train_seconds={train_seconds:.2f} "
+                f"train_batch_fetch_seconds={train_timing['batch_fetch_seconds']:.2f} "
+                f"train_batch_step_seconds={train_timing['batch_step_seconds']:.2f} "
+                f"validation_seconds={validation_seconds:.2f} "
+                f"validation_batch_fetch_seconds="
+                f"{validation_timing['batch_fetch_seconds']:.2f} "
+                f"validation_batch_step_seconds="
+                f"{validation_timing['batch_step_seconds']:.2f}",
+                flush=True,
             )
 
     scenario_ids = [episode.scenario_id for episode in episodes]
@@ -758,13 +796,32 @@ def _run_epoch(
     global_step: int,
     training: bool,
     gradient_clip: float,
-) -> tuple[dict[str, float], int]:
+) -> tuple[dict[str, float], int, dict[str, float]]:
     model.train(training)
     totals = {"loss": 0.0, "continuous": 0.0, "discrete": 0.0, "physics": 0.0}
     batches = 0
+    batch_fetch_seconds = 0.0
+    batch_step_seconds = 0.0
     context = torch.enable_grad if training else torch.no_grad
     with context():
-        for raw_batch in loader:
+        loader_iterator = iter(loader)
+        while True:
+            batch_fetch_started = time.perf_counter()
+            try:
+                raw_batch = next(loader_iterator)
+            except StopIteration:
+                break
+            batch_fetch_elapsed = time.perf_counter() - batch_fetch_started
+            batch_fetch_seconds += batch_fetch_elapsed
+            if batches == 0:
+                print(
+                    f"[Distill] first batch fetched mode="
+                    f"{'train' if training else 'validation'} "
+                    f"rows={len(raw_batch['mask'])} "
+                    f"fetch_seconds={batch_fetch_elapsed:.2f}",
+                    flush=True,
+                )
+            batch_step_started = time.perf_counter()
             batch = _move_batch(raw_batch, device)
             if training:
                 if optimizer is None:
@@ -784,9 +841,17 @@ def _run_epoch(
             for name, value in components.items():
                 totals[name] += float(value.detach())
             batches += 1
+            batch_step_seconds += time.perf_counter() - batch_step_started
     if batches == 0:
         raise RuntimeError("Data loader yielded no batches.")
-    return {key: value / batches for key, value in totals.items()}, global_step
+    return (
+        {key: value / batches for key, value in totals.items()},
+        global_step,
+        {
+            "batch_fetch_seconds": batch_fetch_seconds,
+            "batch_step_seconds": batch_step_seconds,
+        },
+    )
 
 
 def _checkpoint_payload(
