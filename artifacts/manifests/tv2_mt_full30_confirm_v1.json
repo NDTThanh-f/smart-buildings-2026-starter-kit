@@ -1,0 +1,122 @@
+{
+  "run_id": "tv2_mt_full30_confirm_v1",
+  "timestamp_utc": "2026-12-06T17:45:53.517233+00:00",
+  "owner": "tv2",
+  "task": "benchmark_full_30",
+  "round": 0,
+  "stage": "benchmark",
+  "arch": "v28_base,multi_teacher_oracle",
+  "status": "completed",
+  "git_commit_hash": "dfe86b5-dirty",
+  "seed": 0,
+  "split": "val",
+  "audit_overlap_count": 6,
+  "building_ids": [
+    "building_train_1",
+    "building_train_2",
+    "building_train_4",
+    "building_train_5",
+    "building_train_7",
+    "building_train_8"
+  ],
+  "scenario_ids": [
+    "building_train_1/atlanta_2",
+    "building_train_1/denver_7",
+    "building_train_1/fairbanks_1",
+    "building_train_1/phoenix_5",
+    "building_train_1/singapore_8",
+    "building_train_2/atlanta_3",
+    "building_train_2/denver_8",
+    "building_train_2/fairbanks_2",
+    "building_train_2/phoenix_6",
+    "building_train_2/singapore_1",
+    "building_train_4/atlanta_5",
+    "building_train_4/denver_2",
+    "building_train_4/fairbanks_4",
+    "building_train_4/phoenix_8",
+    "building_train_4/singapore_3",
+    "building_train_5/atlanta_6",
+    "building_train_5/denver_3",
+    "building_train_5/fairbanks_5",
+    "building_train_5/phoenix_1",
+    "building_train_5/singapore_4",
+    "building_train_7/atlanta_8",
+    "building_train_7/denver_5",
+    "building_train_7/fairbanks_7",
+    "building_train_7/phoenix_3",
+    "building_train_7/singapore_6",
+    "building_train_8/atlanta_1",
+    "building_train_8/denver_6",
+    "building_train_8/fairbanks_8",
+    "building_train_8/phoenix_4",
+    "building_train_8/singapore_7"
+  ],
+  "total_episodes": 60,
+  "total_steps": 518400,
+  "feature_schema_version": "v1_kelvin_zscore_map",
+  "teacher_version": "v28_base,multi_teacher_oracle",
+  "model_version": "none",
+  "resume_from": null,
+  "compute": {
+    "quota_cycle": "cycle_1_d1_d5",
+    "accelerator": "CPU",
+    "gpu_name": "None",
+    "active_gpu_count": 0,
+    "max_cuda_mem_mb": 0.0,
+    "wall_time_minutes": 0.007,
+    "estimated_gpu_hours": 0.0
+  },
+  "metrics": {
+    "summary_by_policy": {
+      "multi_teacher_oracle": {
+        "unique_scenarios": 30,
+        "mean": 0.006873,
+        "median": 0.005022,
+        "worst": 0.043908,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 26.5889,
+        "reference_baselines": {
+          "pid_water": 0.05414,
+          "pid": 0.06736,
+          "fixed_setpoint": 0.06592,
+          "bang_bang": 0.2252
+        }
+      },
+      "v28_base": {
+        "unique_scenarios": 30,
+        "mean": 0.006956,
+        "median": 0.005029,
+        "worst": 0.046527,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 9.2538,
+        "reference_baselines": {
+          "pid_water": 0.05414,
+          "pid": 0.06736,
+          "fixed_setpoint": 0.06592,
+          "bang_bang": 0.2252
+        }
+      }
+    },
+    "runtime_profile": {
+      "cpu_count": 4,
+      "num_workers": 4,
+      "peak_ram_mb": 0.0,
+      "nan_count": 0,
+      "avg_inference_ms_per_step": 17.9213
+    }
+  },
+  "config": {
+    "owner": "tv2",
+    "task": "benchmark_full_30",
+    "seed": 0,
+    "split": "val",
+    "quota_cycle": "cycle_1_d1_d5",
+    "device": "cpu",
+    "teacher_version": "v28_base,multi_teacher_oracle",
+    "model_version": "none",
+    "split_type": "full_30",
+    "steps_per_episode": 8640,
+    "workers": 4,
+    "total_shards": 5
+  }
+}
