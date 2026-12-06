@@ -2,4 +2,7 @@ run_id,round,owner,stage,arch,split,mean_score,median_score,worst_score,estimate
 parser_six_buildings_20261130_2226,0,tv1,benchmark,none,smoke_test,,,,0.0,artifacts/manifests/parser_six_buildings_20261130_2226.json,2026-11-30T15:31:51.041156+00:00
 pid_water_smoke_20261130_2226,0,tv1,submission,pid_water,smoke_test,,,,0.0,artifacts/manifests/pid_water_smoke_20261130_2226.json,2026-11-30T15:32:45.807565+00:00
 synth_60b_v1,0,tv2,benchmark,none,train,,,,0.0,artifacts/manifests/synth_60b_v1.json,2026-12-04T12:25:47.291156+00:00
+tv2_mt_full30_confirm_v1,0,tv2,benchmark,"v28_base,multi_teacher_oracle",val,,,,0.0,artifacts/manifests/tv2_mt_full30_confirm_v1.json,2026-12-06T17:45:53.517233+00:00
+tv2_proxy6_teachers_v1,0,tv2,benchmark,"v28_base,v28_reactive,v28_lookahead,multi_teacher_oracle",val,,,,0.0,artifacts/manifests/tv2_proxy6_teachers_v1.json,2026-12-06T11:44:54.920807+00:00
 tv2_rollout_60b_v1,0,tv2,rollout,multi_teacher_oracle,train,,,,0.0,artifacts/manifests/tv2_rollout_60b_v1.json,2026-12-05T01:21:00.081667+00:00
+tv2_rollout_60b_v2,0,tv2,rollout,multi_teacher_oracle,train,,,,0.0,artifacts/manifests/tv2_rollout_60b_v2.json,2026-12-05T16:18:47.407304+00:00
