@@ -483,6 +483,16 @@ def test_proxy6_sharding_and_upsert(tmp_path: Path):
     shard1 = select_shard(list(PROXY_6_SCENARIOS), shard_index=1, total_shards=2)
     assert len(shard0) == 3 and len(shard1) == 3
     assert set(shard0).isdisjoint(set(shard1))
+    assert shard0 == [
+        ("building_train_1", "fairbanks_1"),
+        ("building_train_2", "phoenix_6"),
+        ("building_train_7", "atlanta_8"),
+    ]
+    assert shard1 == [
+        ("building_train_4", "denver_2"),
+        ("building_train_5", "singapore_4"),
+        ("building_train_8", "phoenix_4"),
+    ]
 
     s0_path = write_shard_csv(
         [

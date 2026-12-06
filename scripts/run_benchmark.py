@@ -43,8 +43,8 @@ from src.utils.sharding import select_shard
 # Fixed 6-scenario Proxy set covering all 6 validation buildings and all 5 weather stations.
 PROXY_6_SCENARIOS: tuple[tuple[str, str], ...] = (
     ("building_train_1", "fairbanks_1"),
-    ("building_train_2", "phoenix_6"),
     ("building_train_4", "denver_2"),
+    ("building_train_2", "phoenix_6"),
     ("building_train_5", "singapore_4"),
     ("building_train_7", "atlanta_8"),
     ("building_train_8", "phoenix_4"),
