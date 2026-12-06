@@ -133,13 +133,12 @@ def _episode(scenario_id: str, building_id: str):
     }
 
 
-def _write_archive(path, episodes, total_shards=1):
+def _write_archive(path, episodes, total_shards=1, merged=False):
     payload = {
         "schema_version": np.asarray(1, dtype=np.int32),
         "run_id": np.asarray("tv2_test_rollout"),
         "owner": np.asarray("TV2"),
-        "session_id": np.asarray("test-session"),
-        "shard_index": np.asarray(0, dtype=np.int32),
+        "shard_index": np.asarray(-1 if merged else 0, dtype=np.int32),
         "total_shards": np.asarray(total_shards, dtype=np.int32),
         "episodes_json": np.asarray(
             json.dumps(
@@ -155,6 +154,8 @@ def _write_archive(path, episodes, total_shards=1):
             )
         ),
     }
+    if not merged:
+        payload["session_id"] = np.asarray("test-session")
     for index, episode in enumerate(episodes):
         prefix = f"episode_{index:03d}_"
         for key in ("observations", "continuous_actions", "discrete_actions"):
@@ -191,6 +192,45 @@ def test_rollout_archive_to_masked_distillation_batch(tmp_path):
     assert batch["x_plant"].shape == (2, 4, 1, len(PLANT_FEATURE_NAMES))
     assert torch.isfinite(loss)
     assert all(torch.isfinite(value) for value in parts.values())
+
+
+def test_merged_rollout_archive_without_session_id_is_loaded(tmp_path):
+    archive_path = tmp_path / "rollouts_merged.npz"
+    _write_archive(
+        archive_path,
+        [
+            _episode("building_0500/atlanta_1", "building_0500"),
+            _episode("building_0501/denver_1", "building_0501"),
+        ],
+        total_shards=5,
+        merged=True,
+    )
+
+    episodes = load_rollout_archives(archive_path)
+
+    assert [episode.scenario_id for episode in episodes] == [
+        "building_0500/atlanta_1",
+        "building_0501/denver_1",
+    ]
+
+
+def test_merged_rollout_archive_cannot_be_mixed_with_raw_shards(tmp_path):
+    archive_dir = tmp_path / "rollouts"
+    archive_dir.mkdir()
+    episodes = [
+        _episode("building_0500/atlanta_1", "building_0500"),
+        _episode("building_0501/denver_1", "building_0501"),
+    ]
+    _write_archive(
+        archive_dir / "rollouts_merged.npz",
+        episodes,
+        total_shards=5,
+        merged=True,
+    )
+    _write_archive(archive_dir / "rollouts_shard.npz", episodes, total_shards=5)
+
+    with pytest.raises(ValueError, match="must be loaded alone"):
+        load_rollout_archives(archive_dir)
 
 
 def test_incomplete_rollout_shard_set_is_rejected(tmp_path):
