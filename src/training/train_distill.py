@@ -72,7 +72,7 @@ class StepDataset(Dataset[tuple[EpisodeFeatures, int]]):
 
 
 def load_rollout_archives(dataset_path: Path) -> list[EpisodeFeatures]:
-    """Load and validate one or more rollout archives without enabling pickle."""
+    """Load a complete raw shard set or one merged rollout archive."""
     paths = _archive_paths(dataset_path)
     if not paths:
         raise FileNotFoundError(f"No rollout .npz archives found under {dataset_path}.")
@@ -83,18 +83,36 @@ def load_rollout_archives(dataset_path: Path) -> list[EpisodeFeatures]:
     total_shards: int | None = None
     shard_indices: set[int] = set()
     session_ids: set[str] = set()
+    merged_archive: bool | None = None
     for archive_path in paths:
         with np.load(archive_path, allow_pickle=False) as archive:
             if int(archive["schema_version"].item()) != 1:
                 raise ValueError(f"Unsupported rollout schema in {archive_path}.")
             shard_run_id = str(archive["run_id"].item())
             shard_owner = str(archive["owner"].item())
-            session_id = str(archive["session_id"].item())
             shard_index = int(archive["shard_index"].item())
             shard_total = int(archive["total_shards"].item())
-            if not shard_run_id or not shard_owner or not session_id:
+            is_merged_archive = shard_index == -1
+            session_id = (
+                str(archive["session_id"].item())
+                if "session_id" in archive.files
+                else ""
+            )
+            if is_merged_archive and len(paths) != 1:
+                raise ValueError("A merged rollout archive must be loaded alone.")
+            if merged_archive is None:
+                merged_archive = is_merged_archive
+            elif merged_archive != is_merged_archive:
+                raise ValueError(
+                    "Do not mix merged rollout archives with raw rollout shards."
+                )
+            if not shard_run_id or not shard_owner or (
+                not is_merged_archive and not session_id
+            ):
                 raise ValueError(f"Incomplete shard identity in {archive_path}.")
-            if shard_total <= 0 or not 0 <= shard_index < shard_total:
+            if shard_total <= 0 or (
+                not is_merged_archive and not 0 <= shard_index < shard_total
+            ):
                 raise ValueError(f"Invalid shard index metadata in {archive_path}.")
             if run_id is None:
                 run_id, owner, total_shards = shard_run_id, shard_owner, shard_total
@@ -107,12 +125,13 @@ def load_rollout_archives(dataset_path: Path) -> list[EpisodeFeatures]:
                     f"Rollout shard identity mismatch in {archive_path}; "
                     "do not mix runs, owners, or shard counts."
                 )
-            if shard_index in shard_indices:
-                raise ValueError(f"Duplicate shard index {shard_index}.")
-            if session_id in session_ids:
-                raise ValueError(f"Duplicate shard session_id {session_id!r}.")
-            shard_indices.add(shard_index)
-            session_ids.add(session_id)
+            if not is_merged_archive:
+                if shard_index in shard_indices:
+                    raise ValueError(f"Duplicate shard index {shard_index}.")
+                if session_id in session_ids:
+                    raise ValueError(f"Duplicate shard session_id {session_id!r}.")
+                shard_indices.add(shard_index)
+                session_ids.add(session_id)
             records = json.loads(str(archive["episodes_json"].item()))
             if not isinstance(records, list) or not records:
                 raise ValueError(f"Archive has no episode records: {archive_path}.")
@@ -156,10 +175,12 @@ def load_rollout_archives(dataset_path: Path) -> list[EpisodeFeatures]:
                         f"Episode {scenario_id} step metadata does not match its arrays."
                     )
                 episodes.append(episode)
-    if total_shards is None or shard_indices != set(range(total_shards)):
+    if total_shards is None:
+        raise ValueError("Rollout archive set has no shard metadata.")
+    if not merged_archive and shard_indices != set(range(total_shards)):
         missing = (
             sorted(set(range(total_shards)) - shard_indices)
-            if total_shards is not None
+            if total_shards > 0
             else []
         )
         raise ValueError(
