@@ -1,0 +1,126 @@
+{
+  "run_id": "tv2_proxy6_teachers_v1",
+  "timestamp_utc": "2026-12-06T11:44:54.920807+00:00",
+  "owner": "tv2",
+  "task": "benchmark_proxy_6",
+  "round": 0,
+  "stage": "benchmark",
+  "arch": "v28_base,v28_reactive,v28_lookahead,multi_teacher_oracle",
+  "status": "completed",
+  "git_commit_hash": "ec72461-dirty",
+  "seed": 0,
+  "split": "val",
+  "audit_overlap_count": 6,
+  "building_ids": [
+    "building_train_1",
+    "building_train_2",
+    "building_train_4",
+    "building_train_5",
+    "building_train_7",
+    "building_train_8"
+  ],
+  "scenario_ids": [
+    "building_train_1/fairbanks_1",
+    "building_train_2/phoenix_6",
+    "building_train_4/denver_2",
+    "building_train_5/singapore_4",
+    "building_train_7/atlanta_8",
+    "building_train_8/phoenix_4"
+  ],
+  "total_episodes": 24,
+  "total_steps": 207360,
+  "feature_schema_version": "v1_kelvin_zscore_map",
+  "teacher_version": "v28_base,v28_reactive,v28_lookahead,multi_teacher_oracle",
+  "model_version": "none",
+  "resume_from": null,
+  "compute": {
+    "quota_cycle": "cycle_1_d1_d5",
+    "accelerator": "CPU",
+    "gpu_name": "None",
+    "active_gpu_count": 0,
+    "max_cuda_mem_mb": 0.0,
+    "wall_time_minutes": 0.008,
+    "estimated_gpu_hours": 0.0
+  },
+  "metrics": {
+    "summary_by_policy": {
+      "multi_teacher_oracle": {
+        "unique_scenarios": 6,
+        "mean": 0.012792,
+        "median": 0.006563,
+        "worst": 0.043908,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 25.8718,
+        "reference_baselines": {
+          "pid_water": 0.10863,
+          "pid": 0.12746,
+          "fixed_setpoint": 0.11007,
+          "bang_bang": 0.25779
+        }
+      },
+      "v28_base": {
+        "unique_scenarios": 6,
+        "mean": 0.013215,
+        "median": 0.00654,
+        "worst": 0.046527,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 9.5919,
+        "reference_baselines": {
+          "pid_water": 0.10863,
+          "pid": 0.12746,
+          "fixed_setpoint": 0.11007,
+          "bang_bang": 0.25779
+        }
+      },
+      "v28_lookahead": {
+        "unique_scenarios": 6,
+        "mean": 0.012834,
+        "median": 0.006589,
+        "worst": 0.044066,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 15.8026,
+        "reference_baselines": {
+          "pid_water": 0.10863,
+          "pid": 0.12746,
+          "fixed_setpoint": 0.11007,
+          "bang_bang": 0.25779
+        }
+      },
+      "v28_reactive": {
+        "unique_scenarios": 6,
+        "mean": 0.012792,
+        "median": 0.006563,
+        "worst": 0.043908,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 9.911,
+        "reference_baselines": {
+          "pid_water": 0.10863,
+          "pid": 0.12746,
+          "fixed_setpoint": 0.11007,
+          "bang_bang": 0.25779
+        }
+      }
+    },
+    "runtime_profile": {
+      "cpu_count": 4,
+      "num_workers": 4,
+      "peak_ram_mb": 0.0,
+      "nan_count": 0,
+      "avg_inference_ms_per_step": 15.2943
+    }
+  },
+  "config": {
+    "owner": "tv2",
+    "task": "benchmark_proxy_6",
+    "seed": 0,
+    "split": "val",
+    "quota_cycle": "cycle_1_d1_d5",
+    "device": "cpu",
+    "teacher_version": "v28_base,v28_reactive,v28_lookahead,multi_teacher_oracle",
+    "model_version": "none",
+    "split_type": "proxy_6",
+    "steps_per_episode": 8640,
+    "workers": 4,
+    "total_shards": 2
+  }
+}
