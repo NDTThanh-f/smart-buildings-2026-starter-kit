@@ -1,0 +1,3 @@
+run_id,policy_id,split_type,scenario_id,building_id,weather,total_steps,total_reward,mean_reward,abs_mean_reward,productivity_regret,energy_cost,carbon_emission,inference_ms_per_step,wall_time_sec,nan_count
+tv2_gru_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s17_smoke,transfer,smoke,building_train_1/fairbanks_1,building_train_1,fairbanks_1,288,-0.8062526006251574,-0.0027994881966151,0.0027994881966151,0.0,1.2143700532615185,2.8168929368257523,47.369,48.426,0
+tv2_gru_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s17_smoke,transfer,smoke,building_train_8/phoenix_4,building_train_8,phoenix_4,288,-0.5261332243680954,-0.0018268514735003,0.0018268514735003,0.0,2.1578071862459183,0.4728589560836553,49.4202,38.158,0
