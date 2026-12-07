@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import contextlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import random
 import re
 import tempfile
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -55,8 +57,28 @@ class EpisodeFeatures:
         return int(self.x_zone.shape[0])
 
 
-class StepDataset(Dataset[tuple[EpisodeFeatures, int]]):
-    def __init__(self, episodes: list[EpisodeFeatures]) -> None:
+@dataclass(frozen=True)
+class _NormalizedEpisode:
+    """Episode with pre-normalized inputs and physics targets for collation."""
+
+    x_zone: np.ndarray
+    x_ahu: np.ndarray
+    x_plant: np.ndarray
+    next_zone_temp: np.ndarray
+    zone_actions: np.ndarray
+    ahu_actions: np.ndarray
+    plant_actions: np.ndarray
+    plant_action_mask: np.ndarray
+    discrete_actions: np.ndarray
+    discrete_action_mask: np.ndarray
+    steps: int
+
+
+EpisodeSample = EpisodeFeatures | _NormalizedEpisode
+
+
+class StepDataset(Dataset[tuple[EpisodeSample, int]]):
+    def __init__(self, episodes: list[EpisodeSample]) -> None:
         self.episodes = episodes
         self.indices = [
             (episode_index, step)
@@ -67,7 +89,7 @@ class StepDataset(Dataset[tuple[EpisodeFeatures, int]]):
     def __len__(self) -> int:
         return len(self.indices)
 
-    def __getitem__(self, index: int) -> tuple[EpisodeFeatures, int]:
+    def __getitem__(self, index: int) -> tuple[EpisodeSample, int]:
         episode_index, step = self.indices[index]
         return self.episodes[episode_index], step
 
@@ -312,10 +334,68 @@ def compute_normalization(
     return result
 
 
+def _pre_normalize_episodes(
+    episodes: list[EpisodeFeatures],
+    norm_stats: dict[str, dict[str, list[float]]],
+) -> list[_NormalizedEpisode]:
+    """Normalize feature arrays once instead of repeating it in each collate."""
+    mean = {
+        key: np.asarray(value["mean"], dtype=np.float32)
+        for key, value in norm_stats.items()
+    }
+    std = {
+        key: np.asarray(value["std"], dtype=np.float32)
+        for key, value in norm_stats.items()
+    }
+    normalized = []
+    for episode in episodes:
+        next_zone_temp = np.asarray(
+            (episode.x_zone[:, :, 0] - TEMPERATURE_CENTER_K)
+            / TEMPERATURE_SCALE_K,
+            dtype=np.float32,
+        )
+        normalized.append(
+            _NormalizedEpisode(
+                x_zone=_normalize(episode.x_zone, mean["zone"], std["zone"]),
+                x_ahu=_normalize(episode.x_ahu, mean["ahu"], std["ahu"]),
+                x_plant=_normalize(episode.x_plant, mean["plant"], std["plant"]),
+                next_zone_temp=next_zone_temp,
+                zone_actions=episode.zone_actions,
+                ahu_actions=episode.ahu_actions,
+                plant_actions=episode.plant_actions,
+                plant_action_mask=episode.plant_action_mask,
+                discrete_actions=episode.discrete_actions,
+                discrete_action_mask=episode.discrete_action_mask,
+                steps=episode.steps,
+            )
+        )
+    return normalized
+
+
+class _BatchCollator:
+    """Picklable collator for pre-normalized episodes."""
+
+    def __init__(self, window_size: int) -> None:
+        self.window_size = window_size
+
+    def __call__(
+        self, samples: list[tuple[EpisodeSample, int]]
+    ) -> dict[str, torch.Tensor]:
+        return _assemble_batch(samples, self.window_size)
+
+
 def collate_batch(
-    samples: list[tuple[EpisodeFeatures, int]],
+    samples: list[tuple[EpisodeSample, int]],
     window_size: int,
     norm_stats: dict[str, dict[str, list[float]]],
+) -> dict[str, torch.Tensor]:
+    return _assemble_batch(samples, window_size, norm_stats=norm_stats)
+
+
+def _assemble_batch(
+    samples: list[tuple[EpisodeSample, int]],
+    window_size: int,
+    norm_stats: dict[str, dict[str, list[float]]] | None = None,
 ) -> dict[str, torch.Tensor]:
     batch_size = len(samples)
     max_zones = max(episode.x_zone.shape[1] for episode, _ in samples)
@@ -338,14 +418,22 @@ def collate_batch(
     target_discrete_mask = np.zeros_like(target_discrete, dtype=np.bool_)
     next_zone_temp = np.zeros((batch_size, max_zones), dtype=np.float32)
     physics_mask = np.zeros((batch_size, max_zones), dtype=np.bool_)
-    mean = {
-        key: np.asarray(value["mean"], dtype=np.float32)
-        for key, value in norm_stats.items()
-    }
-    std = {
-        key: np.asarray(value["std"], dtype=np.float32)
-        for key, value in norm_stats.items()
-    }
+    mean = (
+        {
+            key: np.asarray(value["mean"], dtype=np.float32)
+            for key, value in norm_stats.items()
+        }
+        if norm_stats is not None
+        else None
+    )
+    std = (
+        {
+            key: np.asarray(value["std"], dtype=np.float32)
+            for key, value in norm_stats.items()
+        }
+        if norm_stats is not None
+        else None
+    )
 
     for batch_index, (episode, step) in enumerate(samples):
         zone_count = episode.x_zone.shape[1]
@@ -357,12 +445,13 @@ def collate_batch(
         ahu_window = episode.x_ahu[first_step : step + 1]
         plant_window = episode.x_plant[first_step : step + 1]
 
-        normalized_zone = _normalize(zone_window, mean["zone"], std["zone"])
-        normalized_ahu = _normalize(ahu_window, mean["ahu"], std["ahu"])
-        normalized_plant = _normalize(plant_window, mean["plant"], std["plant"])
-        x_zone[batch_index, output_start:, :zone_count] = normalized_zone
-        x_ahu[batch_index, output_start:, :ahu_count] = normalized_ahu
-        x_plant[batch_index, output_start:] = normalized_plant
+        if mean is not None and std is not None:
+            zone_window = _normalize(zone_window, mean["zone"], std["zone"])
+            ahu_window = _normalize(ahu_window, mean["ahu"], std["ahu"])
+            plant_window = _normalize(plant_window, mean["plant"], std["plant"])
+        x_zone[batch_index, output_start:, :zone_count] = zone_window
+        x_ahu[batch_index, output_start:, :ahu_count] = ahu_window
+        x_plant[batch_index, output_start:] = plant_window
         mask[batch_index, output_start:, :zone_count] = True
 
         target_zone[batch_index, :zone_count] = episode.zone_actions[step]
@@ -375,10 +464,15 @@ def collate_batch(
         )
 
         if step + 1 < episode.steps:
-            raw_next_temp = episode.x_zone[step + 1, :, 0]
-            next_zone_temp[batch_index, :zone_count] = (
-                raw_next_temp - TEMPERATURE_CENTER_K
-            ) / TEMPERATURE_SCALE_K
+            if isinstance(episode, _NormalizedEpisode):
+                next_zone_temp[batch_index, :zone_count] = episode.next_zone_temp[
+                    step + 1
+                ]
+            else:
+                raw_next_temp = episode.x_zone[step + 1, :, 0]
+                next_zone_temp[batch_index, :zone_count] = (
+                    raw_next_temp - TEMPERATURE_CENTER_K
+                ) / TEMPERATURE_SCALE_K
             physics_mask[batch_index, :zone_count] = True
 
     return {
@@ -535,6 +629,14 @@ def train(
     )
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is not available.")
+    requested_use_amp = bool(train_config.get("use_amp", False))
+    use_amp = requested_use_amp and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda") if use_amp else None
+    if requested_use_amp and not use_amp:
+        print(
+            "[Distill] AMP requested but disabled because the selected device is not CUDA.",
+            flush=True,
+        )
 
     data_started = time.perf_counter()
     episodes = load_rollout_archives(dataset_path)
@@ -545,35 +647,53 @@ def train(
         flush=True,
     )
     setup_started = time.perf_counter()
+    scenario_ids = [episode.scenario_id for episode in episodes]
+    building_ids = sorted({episode.building_id for episode in episodes})
+    total_steps = sum(episode.steps for episode in episodes)
     train_episodes, validation_episodes = _split_episodes(
         episodes, seed=seed, validation_fraction=val_fraction
     )
     norm_stats = compute_normalization(train_episodes)
-    collate = lambda samples: collate_batch(samples, history_size, norm_stats)
-    train_dataset = StepDataset(train_episodes)
+    train_normalized = _pre_normalize_episodes(train_episodes, norm_stats)
+    validation_normalized = _pre_normalize_episodes(
+        validation_episodes, norm_stats
+    )
+    del train_episodes, validation_episodes, episodes
+
+    collate = _BatchCollator(history_size)
+    default_workers = min(2, os.cpu_count() or 0) if device.type == "cuda" else 0
+    configured_workers = train_config.get("num_workers")
+    num_workers = (
+        default_workers
+        if configured_workers is None
+        else int(configured_workers)
+    )
+    if num_workers < 0:
+        raise ValueError("training.num_workers must be non-negative.")
+    train_config["num_workers"] = num_workers
+    loader_kwargs: dict[str, Any] = {
+        "batch_size": batch_size,
+        "collate_fn": collate,
+        "num_workers": num_workers,
+        "pin_memory": device.type == "cuda",
+    }
+    if num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+    train_dataset = StepDataset(train_normalized)
+    validation_dataset = StepDataset(validation_normalized)
     train_loader = DataLoader(
         train_dataset,
-        batch_size=batch_size,
         shuffle=True,
-        collate_fn=collate,
-        num_workers=0,
+        **loader_kwargs,
     )
     validation_loader = DataLoader(
-        StepDataset(validation_episodes),
-        batch_size=batch_size,
+        validation_dataset,
         shuffle=False,
-        collate_fn=collate,
-        num_workers=0,
+        **loader_kwargs,
     )
 
     model = build_model(config).to(device)
-    model_config = {
-        "arch_type": model.arch_type,
-        "hidden_dim": model.hidden_dim,
-        "num_layers": model.num_layers,
-        "num_heads": model.num_heads,
-        "dropout": model.dropout_rate,
-    }
+    model_config = _student_model_config(model)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(train_config.get("learning_rate", 3e-4)),
@@ -600,9 +720,33 @@ def train(
             raise ValueError(
                 "Resume dataset normalization changed; use the original dataset."
             )
+        checkpoint_config = checkpoint.get("config", {})
+        checkpoint_training_config = (
+            checkpoint_config.get("training", {})
+            if isinstance(checkpoint_config, dict)
+            else {}
+        )
+        checkpoint_used_amp = bool(
+            checkpoint_training_config.get("use_amp", False)
+        )
+        if checkpoint_used_amp != requested_use_amp:
+            raise ValueError(
+                "Resume checkpoint use_amp setting does not match the run config."
+            )
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+        if scaler is not None:
+            scaler_state = checkpoint.get("amp_scaler_state_dict")
+            if isinstance(scaler_state, dict):
+                scaler.load_state_dict(scaler_state)
+            else:
+                warnings.warn(
+                    "Resuming AMP training from a checkpoint without GradScaler "
+                    "state; the scaler will start from its default scale.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         start_epoch = int(checkpoint["epoch"])
         global_step = int(checkpoint["global_step"])
         best_validation_loss = float(checkpoint.get("best_validation_loss", math.inf))
@@ -617,8 +761,10 @@ def train(
     setup_seconds = time.perf_counter() - setup_started
     print(
         f"[Distill] phase=setup seconds={setup_seconds:.2f} "
-        f"train_episodes={len(train_episodes)} "
-        f"validation_episodes={len(validation_episodes)}",
+        f"train_episodes={len(train_normalized)} "
+        f"validation_episodes={len(validation_normalized)} "
+        f"num_workers={num_workers} pin_memory={device.type == 'cuda'} "
+        f"amp={use_amp}",
         flush=True,
     )
 
@@ -662,8 +808,12 @@ def train(
         "validation_continuous_loss",
         "validation_discrete_loss",
         "learning_rate",
+        "skipped_amp_updates",
     )
     history_mode = "a" if resume_from is not None and history_path.exists() else "w"
+    if history_mode == "a":
+        _upgrade_history_fields(history_path, history_fields)
+    total_skipped_amp_updates = 0
     with history_path.open(history_mode, encoding="utf-8", newline="") as history_file:
         writer = csv.DictWriter(history_file, fieldnames=history_fields)
         if history_mode == "w":
@@ -680,6 +830,8 @@ def train(
                 global_step,
                 training=True,
                 gradient_clip=float(train_config.get("gradient_clip", 1.0)),
+                scaler=scaler,
+                use_amp=use_amp,
             )
             train_seconds = time.perf_counter() - train_started
             validation_started = time.perf_counter()
@@ -692,10 +844,13 @@ def train(
                 global_step=global_step,
                 training=False,
                 gradient_clip=0.0,
+                use_amp=use_amp,
             )
             validation_seconds = time.perf_counter() - validation_started
             scheduler.step()
             validation_loss = validation_metrics["loss"]
+            skipped_amp_updates = int(train_timing["skipped_amp_updates"])
+            total_skipped_amp_updates += skipped_amp_updates
             checkpoint_payload = _checkpoint_payload(
                 run_id=run_id,
                 model=model,
@@ -707,6 +862,7 @@ def train(
                 model_config=model_config,
                 norm_stats=norm_stats,
                 config=config,
+                scaler=scaler,
             )
             _atomic_torch_save(checkpoint_payload, last_path)
             if validation_loss < best_validation_loss:
@@ -724,6 +880,7 @@ def train(
                 "validation_continuous_loss": validation_metrics["continuous"],
                 "validation_discrete_loss": validation_metrics["discrete"],
                 "learning_rate": optimizer.param_groups[0]["lr"],
+                "skipped_amp_updates": skipped_amp_updates,
             }
             writer.writerow(row)
             history_file.flush()
@@ -739,13 +896,11 @@ def train(
                 f"validation_batch_fetch_seconds="
                 f"{validation_timing['batch_fetch_seconds']:.2f} "
                 f"validation_batch_step_seconds="
-                f"{validation_timing['batch_step_seconds']:.2f}",
+                f"{validation_timing['batch_step_seconds']:.2f} "
+                f"skipped_amp_updates={skipped_amp_updates}",
                 flush=True,
             )
 
-    scenario_ids = [episode.scenario_id for episode in episodes]
-    building_ids = sorted({episode.building_id for episode in episodes})
-    total_steps = sum(episode.steps for episode in episodes)
     manifest_path = save_manifest(
         run_id=run_id,
         config={
@@ -769,7 +924,7 @@ def train(
             "split": "train",
             "building_ids": building_ids,
             "scenario_ids": scenario_ids,
-            "total_episodes": len(episodes),
+            "total_episodes": len(scenario_ids),
             "total_steps": total_steps,
             "wall_time_minutes": timer.elapsed_minutes(),
             "metrics": {
@@ -777,6 +932,8 @@ def train(
                 "overfit_gate_initial_loss": initial_loss,
                 "overfit_gate_final_loss": final_loss,
                 "history_csv": str(history_path),
+                "use_amp": use_amp,
+                "skipped_amp_updates": total_skipped_amp_updates,
             },
         },
         out_dir=manifest_dir,
@@ -796,10 +953,13 @@ def _run_epoch(
     global_step: int,
     training: bool,
     gradient_clip: float,
+    scaler: torch.amp.GradScaler | None = None,
+    use_amp: bool = False,
 ) -> tuple[dict[str, float], int, dict[str, float]]:
     model.train(training)
     totals = {"loss": 0.0, "continuous": 0.0, "discrete": 0.0, "physics": 0.0}
     batches = 0
+    skipped_amp_updates = 0
     batch_fetch_seconds = 0.0
     batch_step_seconds = 0.0
     context = torch.enable_grad if training else torch.no_grad
@@ -827,15 +987,37 @@ def _run_epoch(
                 if optimizer is None:
                     raise ValueError("An optimizer is required in training mode.")
                 optimizer.zero_grad(set_to_none=True)
-            outputs = model(*_model_inputs(batch))
-            loss, components = compute_loss(outputs, batch, physics_weight)
+            amp_context = (
+                torch.amp.autocast("cuda", dtype=torch.float16)
+                if use_amp and device.type == "cuda"
+                else contextlib.nullcontext()
+            )
+            with amp_context:
+                outputs = model(*_model_inputs(batch))
+                loss_outputs = tuple(output.float() for output in outputs)
+                loss, components = compute_loss(
+                    loss_outputs, batch, physics_weight
+                )
             if not torch.isfinite(loss):
                 raise FloatingPointError("Non-finite distillation loss.")
             if training:
-                loss.backward()
-                if gradient_clip > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
-                optimizer.step()
+                if optimizer is None:
+                    raise ValueError("An optimizer is required in training mode.")
+                if scaler is not None:
+                    scale_before = scaler.get_scale()
+                    scaler.scale(loss).backward()
+                    if gradient_clip > 0:
+                        scaler.unscale_(optimizer)
+                        nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                    if scaler.get_scale() < scale_before:
+                        skipped_amp_updates += 1
+                else:
+                    loss.backward()
+                    if gradient_clip > 0:
+                        nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+                    optimizer.step()
                 global_step += 1
             totals["loss"] += float(loss.detach())
             for name, value in components.items():
@@ -850,6 +1032,7 @@ def _run_epoch(
         {
             "batch_fetch_seconds": batch_fetch_seconds,
             "batch_step_seconds": batch_step_seconds,
+            "skipped_amp_updates": float(skipped_amp_updates),
         },
     )
 
@@ -865,8 +1048,9 @@ def _checkpoint_payload(
     model_config: dict[str, Any],
     norm_stats: dict[str, dict[str, list[float]]],
     config: dict[str, Any],
+    scaler: torch.amp.GradScaler | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "run_id": run_id,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -890,6 +1074,38 @@ def _checkpoint_payload(
         "config": config,
         "rng_state": _capture_rng_state(),
     }
+    if scaler is not None:
+        payload["amp_scaler_state_dict"] = scaler.state_dict()
+    return payload
+
+
+def _upgrade_history_fields(
+    history_path: Path, required_fields: tuple[str, ...]
+) -> None:
+    with history_path.open("r", encoding="utf-8", newline="") as history_file:
+        reader = csv.DictReader(history_file)
+        existing_fields = reader.fieldnames or []
+        if existing_fields == list(required_fields):
+            return
+        unexpected_fields = set(existing_fields).difference(required_fields)
+        if unexpected_fields:
+            raise ValueError(
+                f"Cannot resume history with unsupported columns: "
+                f"{sorted(unexpected_fields)}."
+            )
+        rows = list(reader)
+
+    temporary_path = history_path.with_suffix(history_path.suffix + ".tmp")
+    try:
+        with temporary_path.open("w", encoding="utf-8", newline="") as history_file:
+            writer = csv.DictWriter(history_file, fieldnames=required_fields)
+            writer.writeheader()
+            writer.writerows(rows)
+            history_file.flush()
+            os.fsync(history_file.fileno())
+        os.replace(temporary_path, history_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def _capture_rng_state() -> dict[str, Any]:
@@ -1030,16 +1246,23 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _student_model_config(model: StudentPolicyNet) -> dict[str, Any]:
+    model_config = {
+        "arch_type": model.arch_type,
+        "hidden_dim": model.hidden_dim,
+        "num_layers": model.num_layers,
+        "num_heads": model.num_heads,
+        "dropout": model.dropout_rate,
+    }
+    if model.arch_type == "attention_pe":
+        model_config["max_history"] = model.max_history
+    return model_config
+
+
 def _copy_model(model: StudentPolicyNet) -> StudentPolicyNet:
     copied = build_model(
         {
-            "model": {
-                "arch_type": model.arch_type,
-                "hidden_dim": model.hidden_dim,
-                "num_layers": model.num_layers,
-                "num_heads": model.num_heads,
-                "dropout": model.dropout_rate,
-            }
+            "model": _student_model_config(model)
         }
     )
     copied.load_state_dict(model.state_dict(), strict=True)

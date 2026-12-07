@@ -5,7 +5,10 @@ torch = pytest.importorskip("torch")
 from src.models.policy_net import StudentPolicyNet
 
 
-@pytest.mark.parametrize("arch_type", ["attention", "gru", "mlp"])
+@pytest.mark.parametrize(
+    "arch_type",
+    ["attention", "attention_pe", "gru", "mlp", "gru_ctx", "mlp_ctx"],
+)
 def test_student_policy_shapes_and_auxiliary_head(arch_type: str):
     model = StudentPolicyNet(
         arch_type=arch_type,
@@ -40,9 +43,19 @@ def test_student_policy_shapes_and_auxiliary_head(arch_type: str):
     assert all(torch.isfinite(output).all() for output in outputs)
 
 
-def test_attention_handles_fully_padded_history_without_nan():
+@pytest.mark.parametrize(
+    "arch_type",
+    ["attention", "attention_pe", "gru", "mlp", "gru_ctx", "mlp_ctx"],
+)
+def test_student_policy_handles_fully_padded_history_without_nan(
+    arch_type: str,
+):
     model = StudentPolicyNet(
-        hidden_dim=32, num_layers=1, num_heads=4, dropout=0.0
+        arch_type=arch_type,
+        hidden_dim=32,
+        num_layers=1,
+        num_heads=4,
+        dropout=0.0,
     ).eval()
     inputs = (
         torch.zeros(1, 2, 3, 10),
@@ -54,3 +67,95 @@ def test_attention_handles_fully_padded_history_without_nan():
     outputs = model(*inputs)
 
     assert all(torch.isfinite(output).all() for output in outputs)
+
+
+@pytest.mark.parametrize("arch_type", ["gru_ctx", "mlp_ctx"])
+def test_context_architectures_exchange_information_between_entities(
+    arch_type: str,
+):
+    model = StudentPolicyNet(
+        arch_type=arch_type,
+        hidden_dim=8,
+        num_layers=2,
+        num_heads=2,
+        dropout=0.0,
+    ).eval()
+    with torch.no_grad():
+        model.context_projection.weight.fill_(1.0)
+        model.context_projection.bias.zero_()
+
+    tokens = torch.zeros(1, 2, 4, 8)
+    valid = torch.ones(1, 2, 4, dtype=torch.bool)
+    changed_tokens = tokens.clone()
+    changed_tokens[:, :, 2] = 1.0
+
+    baseline = model._add_cross_entity_context(tokens, valid, zones=2, ahus=1)
+    changed = model._add_cross_entity_context(
+        changed_tokens, valid, zones=2, ahus=1
+    )
+
+    assert not torch.equal(baseline[:, :, :2], changed[:, :, :2])
+
+
+def test_context_pooling_ignores_masked_entities():
+    model = StudentPolicyNet(
+        arch_type="mlp_ctx",
+        hidden_dim=8,
+        num_layers=1,
+        num_heads=2,
+        dropout=0.0,
+    ).eval()
+    tokens = torch.zeros(1, 2, 4, 8)
+    valid = torch.ones(1, 2, 4, dtype=torch.bool)
+    valid[:, :, 2] = False
+    changed_tokens = tokens.clone()
+    changed_tokens[:, :, 2] = 100.0
+
+    baseline = model._add_cross_entity_context(tokens, valid, zones=2, ahus=1)
+    changed = model._add_cross_entity_context(
+        changed_tokens, valid, zones=2, ahus=1
+    )
+
+    assert torch.equal(baseline[:, :, :2], changed[:, :, :2])
+
+
+def test_gru_ctx_uses_configured_layers_and_ignores_left_padding_values():
+    model = StudentPolicyNet(
+        arch_type="gru_ctx",
+        hidden_dim=8,
+        num_layers=3,
+        num_heads=2,
+        dropout=0.0,
+    ).eval()
+    tokens = torch.randn(1, 3, 4, 8)
+    valid = torch.ones(1, 3, 4, dtype=torch.bool)
+    valid[:, 0] = False
+    changed_tokens = tokens.clone()
+    changed_tokens[:, 0] = 100.0
+
+    baseline = model._run_stacked_gru(tokens, valid)
+    changed = model._run_stacked_gru(changed_tokens, valid)
+
+    assert len(model.gru_cells) == 3
+    assert torch.allclose(baseline, changed)
+
+
+def test_attention_pe_uses_configured_history_and_rejects_longer_inputs():
+    model = StudentPolicyNet(
+        arch_type="attention_pe",
+        hidden_dim=8,
+        num_layers=1,
+        num_heads=2,
+        dropout=0.0,
+        max_history=4,
+    )
+    assert model.temporal_pos_embedding.shape == (1, 4, 1, 8)
+
+    longer_history = (
+        torch.zeros(1, 5, 2, 10),
+        torch.zeros(1, 5, 1, 13),
+        torch.zeros(1, 5, 1, 11),
+        torch.ones(1, 5, 2, dtype=torch.bool),
+    )
+    with pytest.raises(ValueError, match="exceeds configured max_history"):
+        model(*longer_history)

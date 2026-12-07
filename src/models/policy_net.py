@@ -37,6 +37,10 @@ class StudentPolicyNet(nn.Module):
     ``cont_pred`` concatenates two actions per zone, three per AHU, then three
     plant actions (two water setpoints and the optional pump-pressure setpoint).
     ``disc_logits`` contains one logit per AHU and one pump logit.
+    ``mlp_ctx`` and ``gru_ctx`` add masked cross-entity context at each timestep;
+    ``gru_ctx`` also uses ``num_layers`` stacked recurrent cells.
+    ``attention_pe`` adds a learned temporal position embedding to the attention
+    tokens before applying the spatio-temporal blocks.
     """
 
     def __init__(
@@ -46,6 +50,7 @@ class StudentPolicyNet(nn.Module):
         num_layers: int = 3,
         num_heads: int = 4,
         dropout: float = 0.1,
+        max_history: int = 16,
     ) -> None:
         super().__init__()
         architecture = arch_type.casefold().replace("-", "_")
@@ -55,18 +60,28 @@ class StudentPolicyNet(nn.Module):
             "residual_mlp": "mlp",
         }
         architecture = aliases.get(architecture, architecture)
-        if architecture not in {"attention", "gru", "mlp"}:
+        if architecture not in {
+            "attention",
+            "attention_pe",
+            "gru",
+            "mlp",
+            "gru_ctx",
+            "mlp_ctx",
+        }:
             raise ValueError(f"Unsupported architecture: {arch_type}.")
         if hidden_dim <= 0 or num_layers <= 0:
             raise ValueError("hidden_dim and num_layers must be positive.")
         if not 0.0 <= dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
+        if architecture == "attention_pe" and max_history <= 0:
+            raise ValueError("max_history must be positive for attention_pe.")
 
         self.arch_type = architecture
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.num_heads = num_heads
         self.dropout_rate = dropout
+        self.max_history = max_history
 
         self.zone_encoder = nn.Linear(len(ZONE_FEATURE_NAMES), hidden_dim)
         self.ahu_encoder = nn.Linear(len(AHU_FEATURE_NAMES), hidden_dim)
@@ -74,7 +89,13 @@ class StudentPolicyNet(nn.Module):
         self.entity_type_embedding = nn.Parameter(torch.empty(3, hidden_dim))
         nn.init.normal_(self.entity_type_embedding, std=0.02)
 
-        if architecture == "attention":
+        if architecture in {"gru_ctx", "mlp_ctx"}:
+            self.context_projection = nn.Linear(hidden_dim * 5, hidden_dim)
+        if architecture == "attention_pe":
+            self.temporal_pos_embedding = nn.Parameter(
+                torch.zeros(1, max_history, 1, hidden_dim)
+            )
+        if architecture in {"attention", "attention_pe"}:
             self.blocks = nn.ModuleList(
                 [
                     SpatioTemporalAttentionBlock(hidden_dim, num_heads, dropout)
@@ -83,6 +104,11 @@ class StudentPolicyNet(nn.Module):
             )
         elif architecture == "gru":
             self.temporal_cell = nn.GRUCell(hidden_dim, hidden_dim)
+        elif architecture == "gru_ctx":
+            self.gru_cells = nn.ModuleList(
+                nn.GRUCell(hidden_dim, hidden_dim) for _ in range(num_layers)
+            )
+            self.gru_inter_layer_dropout = nn.Dropout(dropout)
         else:
             self.mlp_blocks = nn.Sequential(
                 *(ResidualMLPBlock(hidden_dim * 2, dropout) for _ in range(num_layers))
@@ -118,12 +144,26 @@ class StudentPolicyNet(nn.Module):
         tokens = torch.cat((zone_tokens, ahu_tokens, plant_tokens), dim=2)
         valid = torch.cat((zone_valid, ahu_valid, plant_valid), dim=2)
 
-        if self.arch_type == "attention":
+        if self.arch_type == "attention_pe":
+            history_steps = tokens.shape[1]
+            if history_steps > self.max_history:
+                raise ValueError(
+                    f"Input history ({history_steps}) exceeds configured "
+                    f"max_history ({self.max_history})."
+                )
+            tokens = tokens + self.temporal_pos_embedding[:, -history_steps:]
+
+        if self.arch_type in {"gru_ctx", "mlp_ctx"}:
+            tokens = self._add_cross_entity_context(tokens, valid, zones, ahus)
+
+        if self.arch_type in {"attention", "attention_pe"}:
             for block in self.blocks:
                 tokens = block(tokens, valid)
             final_tokens = tokens[:, -1]
         elif self.arch_type == "gru":
             final_tokens = self._run_gru(tokens, valid)
+        elif self.arch_type == "gru_ctx":
+            final_tokens = self._run_stacked_gru(tokens, valid)
         else:
             final_tokens = self._run_mlp(tokens, valid)
 
@@ -164,6 +204,54 @@ class StudentPolicyNet(nn.Module):
             hidden = torch.where(valid[:, step].unsqueeze(-1), candidate, hidden)
         return hidden
 
+    def _run_stacked_gru(
+        self, tokens: torch.Tensor, valid: torch.Tensor
+    ) -> torch.Tensor:
+        batch, steps, entities, width = tokens.shape
+        hidden = [
+            tokens.new_zeros((batch, entities, width)) for _ in self.gru_cells
+        ]
+        for step in range(steps):
+            step_valid = valid[:, step].unsqueeze(-1)
+            layer_input = tokens[:, step]
+            for layer_index, cell in enumerate(self.gru_cells):
+                previous = hidden[layer_index]
+                candidate = cell(
+                    layer_input.reshape(batch * entities, width),
+                    previous.reshape(batch * entities, width),
+                ).reshape(batch, entities, width)
+                current = torch.where(step_valid, candidate, previous)
+                hidden[layer_index] = current
+                layer_input = current
+                if layer_index < len(self.gru_cells) - 1:
+                    layer_input = self.gru_inter_layer_dropout(layer_input)
+        return hidden[-1]
+
+    def _add_cross_entity_context(
+        self,
+        tokens: torch.Tensor,
+        valid: torch.Tensor,
+        zones: int,
+        ahus: int,
+    ) -> torch.Tensor:
+        zone_mean, zone_max = _masked_mean_max(
+            tokens[:, :, :zones], valid[:, :, :zones]
+        )
+        ahu_mean, ahu_max = _masked_mean_max(
+            tokens[:, :, zones : zones + ahus],
+            valid[:, :, zones : zones + ahus],
+        )
+        plant_index = zones + ahus
+        plant = tokens[:, :, plant_index]
+        plant = plant.masked_fill(~valid[:, :, plant_index].unsqueeze(-1), 0.0)
+        context = self.context_projection(
+            torch.cat((zone_mean, zone_max, ahu_mean, ahu_max, plant), dim=-1)
+        )
+        context = context.masked_fill(~valid.any(dim=2).unsqueeze(-1), 0.0)
+        return (tokens + context.unsqueeze(2)).masked_fill(
+            ~valid.unsqueeze(-1), 0.0
+        )
+
     def _run_mlp(
         self,
         tokens: torch.Tensor,
@@ -178,17 +266,42 @@ class StudentPolicyNet(nn.Module):
         return self.mlp_projection(self.mlp_blocks(combined))
 
 
+def _masked_mean_max(
+    values: torch.Tensor, valid: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if values.shape[2] == 0:
+        empty = values.new_zeros((*values.shape[:2], values.shape[-1]))
+        return empty, empty
+
+    pool_values = values.float()
+    pool_valid = valid.unsqueeze(-1)
+    weights = pool_valid.to(pool_values.dtype)
+    count = weights.sum(dim=2).clamp_min(1.0)
+    mean = (pool_values * weights).sum(dim=2) / count
+    maximum = pool_values.masked_fill(
+        ~pool_valid, torch.finfo(pool_values.dtype).min
+    ).amax(dim=2)
+    maximum = maximum.masked_fill(~valid.any(dim=2).unsqueeze(-1), 0.0)
+    return mean.to(values.dtype), maximum.to(values.dtype)
+
+
 def build_model(config: dict[str, Any]) -> StudentPolicyNet:
     """Build a network from the serializable model section of a run config."""
     model_config = config.get("model", config)
     if not isinstance(model_config, dict):
         raise TypeError("Model configuration must be a mapping.")
+    data_config = config.get("data", {})
+    if not isinstance(data_config, dict):
+        raise TypeError("data config section must be a mapping.")
     return StudentPolicyNet(
         arch_type=str(model_config.get("arch_type", "attention")),
         hidden_dim=int(model_config.get("hidden_dim", 256)),
         num_layers=int(model_config.get("num_layers", 3)),
         num_heads=int(model_config.get("num_heads", 4)),
         dropout=float(model_config.get("dropout", 0.1)),
+        max_history=int(
+            model_config.get("max_history", data_config.get("history_size", 16))
+        ),
     )
 
 

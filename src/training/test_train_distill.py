@@ -1,4 +1,6 @@
+import csv
 import json
+import pickle
 
 import numpy as np
 import pytest
@@ -13,6 +15,11 @@ from src.features.graph_parser import (
 from src.models.policy_net import StudentPolicyNet
 from src.training.train_distill import (
     _load_checkpoint,
+    _BatchCollator,
+    _checkpoint_payload,
+    _pre_normalize_episodes,
+    _student_model_config,
+    _upgrade_history_fields,
     collate_batch,
     compute_loss,
     compute_normalization,
@@ -179,6 +186,10 @@ def test_rollout_archive_to_masked_distillation_batch(tmp_path):
         window_size=4,
         norm_stats=stats,
     )
+    normalized_episodes = _pre_normalize_episodes(episodes, stats)
+    optimized_batch = _BatchCollator(4)(
+        [(normalized_episodes[0], 0), (normalized_episodes[1], 1)]
+    )
     model = StudentPolicyNet(
         arch_type="gru", hidden_dim=32, num_layers=1, num_heads=4, dropout=0.0
     )
@@ -190,8 +201,16 @@ def test_rollout_archive_to_masked_distillation_batch(tmp_path):
     assert batch["x_zone"].shape == (2, 4, 1, len(ZONE_FEATURE_NAMES))
     assert batch["x_ahu"].shape == (2, 4, 1, len(AHU_FEATURE_NAMES))
     assert batch["x_plant"].shape == (2, 4, 1, len(PLANT_FEATURE_NAMES))
+    for name in batch:
+        assert torch.allclose(batch[name], optimized_batch[name])
     assert torch.isfinite(loss)
     assert all(torch.isfinite(value) for value in parts.values())
+
+
+def test_batch_collator_is_picklable():
+    collator = _BatchCollator(window_size=16)
+
+    assert pickle.loads(pickle.dumps(collator)).window_size == 16
 
 
 def test_merged_rollout_archive_without_session_id_is_loaded(tmp_path):
@@ -340,5 +359,74 @@ def test_distillation_writes_best_last_history_and_manifest(tmp_path):
     assert best_path.is_file()
     assert (output_dir / "last.pt").is_file()
     assert (output_dir / "history.csv").is_file()
-    assert _load_checkpoint(best_path, torch.device("cpu"))["run_id"] == run_id
+    checkpoint = _load_checkpoint(best_path, torch.device("cpu"))
+    assert checkpoint["run_id"] == run_id
+    assert checkpoint["config"]["training"]["num_workers"] == 0
     assert (tmp_path / "artifacts" / "manifests" / f"{run_id}.json").is_file()
+
+
+def test_attention_pe_model_config_preserves_history_size():
+    from src.models.policy_net import build_model
+
+    model = build_model(
+        {
+            "data": {"history_size": 4},
+            "model": {
+                "arch_type": "attention_pe",
+                "hidden_dim": 16,
+                "num_layers": 1,
+                "num_heads": 4,
+                "dropout": 0.0,
+            },
+        }
+    )
+    model_config = _student_model_config(model)
+    restored = StudentPolicyNet(**model_config)
+
+    assert model_config["max_history"] == 4
+    restored.load_state_dict(model.state_dict(), strict=True)
+
+
+def test_amp_scaler_state_is_saved_in_training_checkpoint():
+    model = StudentPolicyNet(
+        arch_type="mlp", hidden_dim=8, num_layers=1, num_heads=2, dropout=0.0
+    )
+    optimizer = torch.optim.AdamW(model.parameters())
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=1)
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+
+    payload = _checkpoint_payload(
+        run_id="tv1_amp_checkpoint",
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        epoch=1,
+        global_step=1,
+        best_validation_loss=1.0,
+        model_config=_student_model_config(model),
+        norm_stats={},
+        config={"data": {"history_size": 4}},
+        scaler=scaler,
+    )
+
+    assert payload["amp_scaler_state_dict"] == scaler.state_dict()
+
+
+def test_history_upgrade_adds_amp_skip_column_without_losing_rows(tmp_path):
+    history_path = tmp_path / "history.csv"
+    history_path.write_text(
+        "epoch,train_loss\n1,0.5\n",
+        encoding="utf-8",
+    )
+
+    _upgrade_history_fields(
+        history_path, ("epoch", "train_loss", "skipped_amp_updates")
+    )
+
+    with history_path.open("r", encoding="utf-8", newline="") as history_file:
+        reader = csv.DictReader(history_file)
+        rows = list(reader)
+        assert reader.fieldnames == ["epoch", "train_loss", "skipped_amp_updates"]
+    assert rows == [
+        {"epoch": "1", "train_loss": "0.5", "skipped_amp_updates": ""}
+    ]
