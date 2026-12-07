@@ -1,15 +1,3 @@
 run_id,round,owner,stage,arch,split,mean_score,median_score,worst_score,estimated_gpu_hours,manifest_path,updated_at
-parser_six_buildings_20261130_2226,0,tv1,benchmark,none,smoke_test,,,,0.0,artifacts/manifests/parser_six_buildings_20261130_2226.json,2026-11-30T15:31:51.041156+00:00
-pid_water_smoke_20261130_2226,0,tv1,submission,pid_water,smoke_test,,,,0.0,artifacts/manifests/pid_water_smoke_20261130_2226.json,2026-11-30T15:32:45.807565+00:00
-tv2_gru_h256_l3_s17,0,tv2,bc,gru,train,,,,3.7188,artifacts/manifests/tv2_gru_h256_l3_s17.json,2026-12-06T17:43:24.501298+00:00
-tv2_gru_h256_l3_s42,0,tv2,bc,gru,train,,,,1.1851,artifacts/manifests/tv2_gru_h256_l3_s42.json,2026-12-06T21:23:54.537548+00:00
-tv2_mlp_h256_l3_s17,0,tv2,bc,mlp,train,,,,0.4501,artifacts/manifests/tv2_mlp_h256_l3_s17.json,2026-12-06T21:51:00.150921+00:00
-tv2_mlp_h256_l3_s42,0,tv2,bc,mlp,train,,,,0.4528,artifacts/manifests/tv2_mlp_h256_l3_s42.json,2026-12-06T22:18:13.149788+00:00
-synth_60b_v1,0,tv2,benchmark,none,train,,,,0.0,artifacts/manifests/synth_60b_v1.json,2026-12-04T12:25:47.291156+00:00
-tv2_gru_h256_l3_s17_proxy6,0,tv2,benchmark,transfer,val,1.207223,0.493669,5.070688,0.0,artifacts/manifests/tv2_gru_h256_l3_s17_proxy6.json,2026-12-06T23:18:38.953456+00:00
-tv2_mlp_h256_l3_s17_proxy6,0,tv2,benchmark,transfer,val,2.224881,1.489707,5.071275,0.0,artifacts/manifests/tv2_mlp_h256_l3_s17_proxy6.json,2026-12-06T23:18:40.118599+00:00
-tv2_mlp_h256_l3_s17_smoke,0,tv2,benchmark,transfer,smoke_test,0.001411,0.001411,0.002492,0.0,artifacts/manifests/tv2_mlp_h256_l3_s17_smoke.json,2026-12-06T22:19:01.060372+00:00
-tv2_mt_full30_confirm_v1,0,tv2,benchmark,"v28_base,multi_teacher_oracle",val,,,,0.0,artifacts/manifests/tv2_mt_full30_confirm_v1.json,2026-12-06T17:45:53.517233+00:00
-tv2_proxy6_teachers_v1,0,tv2,benchmark,"v28_base,v28_reactive,v28_lookahead,multi_teacher_oracle",val,,,,0.0,artifacts/manifests/tv2_proxy6_teachers_v1.json,2026-12-06T11:44:54.920807+00:00
-tv2_rollout_60b_v1,0,tv2,rollout,multi_teacher_oracle,train,,,,0.0,artifacts/manifests/tv2_rollout_60b_v1.json,2026-12-05T01:21:00.081667+00:00
-tv2_rollout_60b_v2,0,tv2,rollout,multi_teacher_oracle,train,,,,0.0,artifacts/manifests/tv2_rollout_60b_v2.json,2026-12-05T16:18:47.407304+00:00
+tv2_mlp_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s17,0,tv2,bc,mlp_ctx,train,,,,0.8698,artifacts/manifests/tv2_mlp_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s17.json,2026-12-07T17:43:33.864554+00:00
+tv2_mlp_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s17_smoke,0,tv2,benchmark,transfer,smoke_test,0.001995,0.001995,0.002237,0.0,artifacts/manifests/tv2_mlp_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s17_smoke.json,2026-12-07T17:44:19.149982+00:00
