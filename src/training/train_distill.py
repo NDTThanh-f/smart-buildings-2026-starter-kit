@@ -14,6 +14,7 @@ import re
 import tempfile
 import time
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -591,11 +592,14 @@ def run_overfit_gate(
 def train(
     config: dict[str, Any],
     run_id: str,
-    dataset_path: Path,
+    dataset_path: Path | Sequence[Path],
     output_dir: Path,
     device_name: str | None = None,
     resume_from: Path | None = None,
     overwrite: bool = False,
+    init_checkpoint_path: Path | None = None,
+    stage: str = "bc",
+    round_index: int = 0,
 ) -> Path:
     timer = RunTimer()
     if not re.fullmatch(r"[a-z0-9_]+", run_id):
@@ -639,7 +643,17 @@ def train(
         )
 
     data_started = time.perf_counter()
-    episodes = load_rollout_archives(dataset_path)
+    if isinstance(dataset_path, Path):
+        episodes = load_rollout_archives(dataset_path)
+    else:
+        dataset_paths = list(dataset_path)
+        if not dataset_paths:
+            raise ValueError("dataset_path sequence must not be empty.")
+        episodes = [
+            episode
+            for path in dataset_paths
+            for episode in load_rollout_archives(path)
+        ]
     data_load_seconds = time.perf_counter() - data_started
     print(
         f"[Distill] phase=data_load_encode seconds={data_load_seconds:.2f} "
@@ -758,6 +772,13 @@ def train(
             f"Training outputs already exist in {output_dir}; pass --resume-from "
             "or --overwrite."
         )
+    if resume_from is None and init_checkpoint_path is not None:
+        init_checkpoint = _load_checkpoint(init_checkpoint_path, device)
+        if init_checkpoint.get("model_config") != model_config:
+            raise ValueError(
+                "Initial checkpoint model_config does not match the run."
+            )
+        model.load_state_dict(init_checkpoint["model_state_dict"], strict=True)
     setup_seconds = time.perf_counter() - setup_started
     print(
         f"[Distill] phase=setup seconds={setup_seconds:.2f} "
@@ -905,8 +926,9 @@ def train(
         run_id=run_id,
         config={
             "owner": str(config.get("owner", "tv1")).lower(),
-            "task": "train_distill",
-            "stage": "bc",
+            "task": "train_dagger" if stage == "dagger" else "train_distill",
+            "stage": stage,
+            "round": round_index,
             "arch": model.arch_type,
             "arch_type": model.arch_type,
             "model_version": f"student_{model.arch_type}_v1",
