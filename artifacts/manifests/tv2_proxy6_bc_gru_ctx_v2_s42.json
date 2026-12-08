@@ -1,13 +1,13 @@
 {
-  "run_id": "tv1_proxy6_bc_attention_v1",
-  "timestamp_utc": "2026-12-07T18:32:49.757110+00:00",
-  "owner": "tv1",
+  "run_id": "tv2_proxy6_bc_gru_ctx_v2_s42",
+  "timestamp_utc": "2026-12-08T11:58:11.491781+00:00",
+  "owner": "tv2",
   "task": "benchmark_proxy_6",
   "round": 0,
   "stage": "benchmark",
   "arch": "transfer",
   "status": "completed",
-  "git_commit_hash": "0e8380c-dirty",
+  "git_commit_hash": "f870c25-dirty",
   "seed": 0,
   "split": "val",
   "audit_overlap_count": 6,
@@ -46,11 +46,11 @@
     "summary_by_policy": {
       "transfer": {
         "unique_scenarios": 6,
-        "mean": 0.099626,
-        "median": 0.04518,
-        "worst": 0.385476,
+        "mean": 0.031666,
+        "median": 0.019986,
+        "worst": 0.102368,
         "nan_count": 0,
-        "avg_inference_ms_per_step": 48.3041,
+        "avg_inference_ms_per_step": 82.5918,
         "reference_baselines": {
           "pid_water": 0.10863,
           "pid": 0.12746,
@@ -64,11 +64,11 @@
       "num_workers": 4,
       "peak_ram_mb": 0.0,
       "nan_count": 0,
-      "avg_inference_ms_per_step": 48.3041
+      "avg_inference_ms_per_step": 82.5918
     }
   },
   "config": {
-    "owner": "tv1",
+    "owner": "tv2",
     "task": "benchmark_proxy_6",
     "seed": 0,
     "split": "val",
