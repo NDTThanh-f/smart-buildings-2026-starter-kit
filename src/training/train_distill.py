@@ -1254,7 +1254,7 @@ def _student_model_config(model: StudentPolicyNet) -> dict[str, Any]:
         "num_heads": model.num_heads,
         "dropout": model.dropout_rate,
     }
-    if model.arch_type == "attention_pe":
+    if model.arch_type in {"attention_pe", "attention_pe_ctx"}:
         model_config["max_history"] = model.max_history
     return model_config
 
