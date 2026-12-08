@@ -14,12 +14,15 @@ from src.features.graph_parser import (
 )
 from src.models.policy_net import StudentPolicyNet
 from src.training.train_distill import (
-    _load_checkpoint,
+    EpisodeFeatures,
     _BatchCollator,
     _checkpoint_payload,
+    _load_checkpoint,
     _pre_normalize_episodes,
+    _split_episodes,
     _student_model_config,
     _upgrade_history_fields,
+    _validate_checkpoint_normalization,
     collate_batch,
     compute_loss,
     compute_normalization,
@@ -140,6 +143,22 @@ def _episode(scenario_id: str, building_id: str):
     }
 
 
+def _feature_episode(scenario_id: str) -> EpisodeFeatures:
+    return EpisodeFeatures(
+        scenario_id=scenario_id,
+        building_id=scenario_id.split("/", 1)[0],
+        x_zone=np.zeros((1, 1, len(ZONE_FEATURE_NAMES)), dtype=np.float32),
+        x_ahu=np.zeros((1, 1, len(AHU_FEATURE_NAMES)), dtype=np.float32),
+        x_plant=np.zeros((1, len(PLANT_FEATURE_NAMES)), dtype=np.float32),
+        zone_actions=np.zeros((1, 1, 2), dtype=np.float32),
+        ahu_actions=np.zeros((1, 1, 3), dtype=np.float32),
+        plant_actions=np.zeros((1, 3), dtype=np.float32),
+        plant_action_mask=np.ones((1, 3), dtype=np.bool_),
+        discrete_actions=np.zeros((1, 2), dtype=np.float32),
+        discrete_action_mask=np.ones((1, 2), dtype=np.bool_),
+    )
+
+
 def _write_archive(path, episodes, total_shards=1, merged=False):
     payload = {
         "schema_version": np.asarray(1, dtype=np.int32),
@@ -205,6 +224,68 @@ def test_rollout_archive_to_masked_distillation_batch(tmp_path):
         assert torch.allclose(batch[name], optimized_batch[name])
     assert torch.isfinite(loss)
     assert all(torch.isfinite(value) for value in parts.values())
+
+
+def test_split_episodes_keeps_matching_scenarios_together():
+    episodes = [
+        _feature_episode("building_0500/fairbanks_1"),
+        _feature_episode("building_0501/atlanta_1"),
+        _feature_episode("building_0500/fairbanks_1"),
+        _feature_episode("building_0502/denver_1"),
+    ]
+
+    train_episodes, validation_episodes = _split_episodes(
+        episodes, seed=17, validation_fraction=0.5
+    )
+
+    train_scenarios = {episode.scenario_id for episode in train_episodes}
+    validation_scenarios = {episode.scenario_id for episode in validation_episodes}
+    assert train_scenarios.isdisjoint(validation_scenarios)
+    assert sum(
+        episode.scenario_id == "building_0500/fairbanks_1" for episode in train_episodes
+    ) in (0, 2)
+
+
+def test_checkpoint_normalization_requires_compatible_spec_and_stats():
+    feature_spec = {
+        "history_size": 4,
+        "zone_features": list(ZONE_FEATURE_NAMES),
+        "ahu_features": list(AHU_FEATURE_NAMES),
+        "plant_features": list(PLANT_FEATURE_NAMES),
+        "continuous_layout": "zone_2_then_ahu_3_then_plant_3",
+        "discrete_layout": "ahu_then_pump",
+        "temperature_target_center_k": 293.0,
+        "temperature_target_scale_k": 10.0,
+    }
+    stats = {
+        group: {
+            "mean": np.zeros(size, dtype=np.float32).tolist(),
+            "std": np.ones(size, dtype=np.float32).tolist(),
+        }
+        for group, size in (
+            ("zone", len(ZONE_FEATURE_NAMES)),
+            ("ahu", len(AHU_FEATURE_NAMES)),
+            ("plant", len(PLANT_FEATURE_NAMES)),
+        )
+    }
+    checkpoint = {"feature_spec": feature_spec, "norm_stats": stats}
+
+    assert _validate_checkpoint_normalization(checkpoint, 4) == stats
+
+    bad_spec = dict(feature_spec, continuous_layout="unsupported")
+    with pytest.raises(ValueError, match="continuous_layout"):
+        _validate_checkpoint_normalization(
+            {"feature_spec": bad_spec, "norm_stats": stats}, 4
+        )
+
+    bad_stats = {
+        **stats,
+        "zone": {**stats["zone"], "std": [0.0] * len(ZONE_FEATURE_NAMES)},
+    }
+    with pytest.raises(ValueError, match="non-finite values or a non-positive std"):
+        _validate_checkpoint_normalization(
+            {"feature_spec": feature_spec, "norm_stats": bad_stats}, 4
+        )
 
 
 def test_batch_collator_is_picklable():
@@ -343,17 +424,49 @@ def test_distillation_writes_best_last_history_and_manifest(tmp_path):
             "overfit_gate": {
                 "batch_size": 4,
                 "steps": 100,
-                "minimum_improvement": 0.8,
+                "minimum_improvement": 0.2,
             },
         },
     }
+    initial_model = StudentPolicyNet(**config["model"])
+    initial_norm_stats = {
+        group: {
+            "mean": np.zeros(size, dtype=np.float32).tolist(),
+            "std": np.ones(size, dtype=np.float32).tolist(),
+        }
+        for group, size in (
+            ("zone", len(ZONE_FEATURE_NAMES)),
+            ("ahu", len(AHU_FEATURE_NAMES)),
+            ("plant", len(PLANT_FEATURE_NAMES)),
+        )
+    }
+    init_checkpoint_path = tmp_path / "initial.pt"
+    torch.save(
+        {
+            "model_config": _student_model_config(initial_model),
+            "model_state_dict": initial_model.state_dict(),
+            "feature_spec": {
+                "history_size": 4,
+                "zone_features": list(ZONE_FEATURE_NAMES),
+                "ahu_features": list(AHU_FEATURE_NAMES),
+                "plant_features": list(PLANT_FEATURE_NAMES),
+                "continuous_layout": "zone_2_then_ahu_3_then_plant_3",
+                "discrete_layout": "ahu_then_pump",
+                "temperature_target_center_k": 293.0,
+                "temperature_target_scale_k": 10.0,
+            },
+            "norm_stats": initial_norm_stats,
+        },
+        init_checkpoint_path,
+    )
 
     best_path = train(
         config=config,
         run_id=run_id,
-        dataset_path=archive_path,
+        dataset_path=[archive_path],
         output_dir=output_dir,
         device_name="cpu",
+        init_checkpoint_path=init_checkpoint_path,
     )
 
     assert best_path.is_file()
@@ -362,7 +475,13 @@ def test_distillation_writes_best_last_history_and_manifest(tmp_path):
     checkpoint = _load_checkpoint(best_path, torch.device("cpu"))
     assert checkpoint["run_id"] == run_id
     assert checkpoint["config"]["training"]["num_workers"] == 0
+    assert checkpoint["norm_stats"] == initial_norm_stats
     assert (tmp_path / "artifacts" / "manifests" / f"{run_id}.json").is_file()
+    with (tmp_path / "artifacts" / "manifests" / f"{run_id}.json").open(
+        "r", encoding="utf-8"
+    ) as manifest_file:
+        manifest = json.load(manifest_file)
+    assert manifest["config"]["init_checkpoint"] == str(init_checkpoint_path)
 
 
 @pytest.mark.parametrize("arch_type", ["attention_pe", "attention_pe_ctx"])

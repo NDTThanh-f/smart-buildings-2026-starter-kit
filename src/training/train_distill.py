@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import contextlib
+import csv
 import json
 import math
 import os
@@ -335,6 +335,71 @@ def compute_normalization(
     return result
 
 
+def _validate_checkpoint_normalization(
+    checkpoint: dict[str, Any],
+    expected_history_size: int,
+) -> dict[str, dict[str, list[float]]]:
+    feature_spec = checkpoint.get("feature_spec")
+    if not isinstance(feature_spec, dict):
+        raise TypeError("Initial checkpoint 'feature_spec' must be a mapping.")
+    expected_spec = {
+        "history_size": expected_history_size,
+        "zone_features": list(ZONE_FEATURE_NAMES),
+        "ahu_features": list(AHU_FEATURE_NAMES),
+        "plant_features": list(PLANT_FEATURE_NAMES),
+        "continuous_layout": "zone_2_then_ahu_3_then_plant_3",
+        "discrete_layout": "ahu_then_pump",
+        "temperature_target_center_k": TEMPERATURE_CENTER_K,
+        "temperature_target_scale_k": TEMPERATURE_SCALE_K,
+    }
+    for key, expected_value in expected_spec.items():
+        if feature_spec.get(key) != expected_value:
+            raise ValueError(
+                f"Initial checkpoint feature_spec mismatch for {key!r}: "
+                f"got {feature_spec.get(key)!r}, expected {expected_value!r}."
+            )
+
+    raw_stats = checkpoint.get("norm_stats")
+    if not isinstance(raw_stats, dict):
+        raise TypeError("Initial checkpoint 'norm_stats' must be a mapping.")
+    expected_dimensions = {
+        "zone": len(ZONE_FEATURE_NAMES),
+        "ahu": len(AHU_FEATURE_NAMES),
+        "plant": len(PLANT_FEATURE_NAMES),
+    }
+    validated: dict[str, dict[str, list[float]]] = {}
+    for group, dimension in expected_dimensions.items():
+        group_stats = raw_stats.get(group)
+        if not isinstance(group_stats, dict):
+            raise TypeError(
+                f"Initial checkpoint norm_stats group {group!r} must be a mapping."
+            )
+        try:
+            mean = np.asarray(group_stats.get("mean"), dtype=np.float32)
+            std = np.asarray(group_stats.get("std"), dtype=np.float32)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Initial checkpoint norm_stats[{group!r}] must contain "
+                "numeric mean and std arrays."
+            ) from exc
+        if mean.shape != (dimension,) or std.shape != (dimension,):
+            raise ValueError(
+                f"Initial checkpoint norm_stats[{group!r}] shape mismatch: "
+                f"mean={mean.shape}, std={std.shape}, expected=({dimension},)."
+            )
+        if (
+            not np.all(np.isfinite(mean))
+            or not np.all(np.isfinite(std))
+            or np.any(std <= 0.0)
+        ):
+            raise ValueError(
+                f"Initial checkpoint norm_stats[{group!r}] has non-finite "
+                "values or a non-positive std."
+            )
+        validated[group] = {"mean": mean.tolist(), "std": std.tolist()}
+    return validated
+
+
 def _pre_normalize_episodes(
     episodes: list[EpisodeFeatures],
     norm_stats: dict[str, dict[str, list[float]]],
@@ -604,6 +669,10 @@ def train(
     timer = RunTimer()
     if not re.fullmatch(r"[a-z0-9_]+", run_id):
         raise ValueError("run_id must contain only lowercase letters, digits, and '_'.")
+    if resume_from is not None and init_checkpoint_path is not None:
+        raise ValueError(
+            "Specify either resume_from or init_checkpoint_path, not both."
+        )
     seed = int(config.get("seed", 0))
     _seed_everything(seed)
     data_config = config.get("data", {})
@@ -667,7 +736,14 @@ def train(
     train_episodes, validation_episodes = _split_episodes(
         episodes, seed=seed, validation_fraction=val_fraction
     )
-    norm_stats = compute_normalization(train_episodes)
+    init_checkpoint: dict[str, Any] | None = None
+    if init_checkpoint_path is not None:
+        init_checkpoint = _load_checkpoint(init_checkpoint_path, device)
+        norm_stats = _validate_checkpoint_normalization(
+            init_checkpoint, expected_history_size=history_size
+        )
+    else:
+        norm_stats = compute_normalization(train_episodes)
     train_normalized = _pre_normalize_episodes(train_episodes, norm_stats)
     validation_normalized = _pre_normalize_episodes(
         validation_episodes, norm_stats
@@ -773,7 +849,8 @@ def train(
             "or --overwrite."
         )
     if resume_from is None and init_checkpoint_path is not None:
-        init_checkpoint = _load_checkpoint(init_checkpoint_path, device)
+        if init_checkpoint is None:
+            raise RuntimeError("Initial checkpoint was not loaded for warm-start.")
         if init_checkpoint.get("model_config") != model_config:
             raise ValueError(
                 "Initial checkpoint model_config does not match the run."
@@ -939,6 +1016,9 @@ def train(
             "device": str(device),
             "status": "completed",
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "init_checkpoint": (
+                str(init_checkpoint_path) if init_checkpoint_path else None
+            ),
             "resume_from": str(resume_from) if resume_from else None,
             "model_config": model_config,
         },
@@ -1206,22 +1286,25 @@ def _archive_paths(path: Path) -> list[Path]:
 def _split_episodes(
     episodes: list[EpisodeFeatures], seed: int, validation_fraction: float
 ) -> tuple[list[EpisodeFeatures], list[EpisodeFeatures]]:
-    if len(episodes) < 2:
-        raise ValueError("At least two distinct episodes are required for validation.")
-    indices = list(range(len(episodes)))
-    random.Random(seed).shuffle(indices)
+    grouped: dict[str, list[EpisodeFeatures]] = {}
+    for episode in episodes:
+        grouped.setdefault(episode.scenario_id, []).append(episode)
+    scenarios = list(grouped)
+    if len(scenarios) < 2:
+        raise ValueError("At least two distinct scenarios are required for validation.")
+    random.Random(seed).shuffle(scenarios)
     validation_count = min(
-        len(episodes) - 1,
-        max(1, round(len(episodes) * validation_fraction)),
+        len(scenarios) - 1,
+        max(1, round(len(scenarios) * validation_fraction)),
     )
-    validation_indices = set(indices[:validation_count])
+    validation_scenarios = set(scenarios[:validation_count])
     train_episodes = [
         episode
-        for index, episode in enumerate(episodes)
-        if index not in validation_indices
+        for episode in episodes
+        if episode.scenario_id not in validation_scenarios
     ]
     validation_episodes = [
-        episode for index, episode in enumerate(episodes) if index in validation_indices
+        episode for episode in episodes if episode.scenario_id in validation_scenarios
     ]
     return train_episodes, validation_episodes
 

@@ -9,8 +9,13 @@ import os
 import re
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 import yaml
@@ -28,15 +33,15 @@ from src.training.collect_multiteacher_data import (
     _write_archive,
     load_scenario_pairs,
 )
-from src.utils.manifest import RunTimer, save_manifest
+from src.utils.manifest import VALID_QUOTA_CYCLES, RunTimer, save_manifest
 from src.utils.sharding import select_shard
 
-DEFAULT_BETA_SCHEDULE = {1: 0.7, 2: 0.4, 3: 0.15, 4: 0.0}
+DEFAULT_BETA_SCHEDULE = {1: 0.5, 2: 0.2, 3: 0.0}
 DEFAULT_DAGGER_DIR = Path("data/dagger")
 
 
 def default_beta_for_round(round_index: int) -> float:
-    """Return the PLAN.md default teacher-mixing probability beta for a round."""
+    """Return the default teacher-mixing probability beta for a DAgger round."""
     if round_index <= 0:
         raise ValueError("DAgger round_index must be positive.")
     return float(DEFAULT_BETA_SCHEDULE.get(round_index, 0.0))
@@ -47,14 +52,81 @@ def _select_dagger_scenarios(
     max_scenarios: int,
     seed: int,
     round_index: int,
+    priority_weathers: Sequence[str] | None = None,
+    required_scenarios: Sequence[str] | None = None,
 ) -> list[tuple[str, str]]:
     if max_scenarios <= 0:
         raise ValueError("max_scenarios must be positive.")
+    if round_index <= 0:
+        raise ValueError("round_index must be positive.")
+    if len(set(pairs)) != len(pairs):
+        raise ValueError("Scenario pairs must be unique.")
+
+    pair_set = set(pairs)
+    chosen: list[tuple[str, str]] = []
+    missing_required: list[str] = []
+    for scenario_id in required_scenarios or ():
+        if not isinstance(scenario_id, str) or scenario_id.count("/") != 1:
+            raise ValueError(
+                f"Invalid required scenario {scenario_id!r}; "
+                "expected 'building_id/weather'."
+            )
+        building_id, weather = scenario_id.split("/", 1)
+        pair = (building_id, weather)
+        if not building_id or not weather:
+            raise ValueError(
+                f"Invalid required scenario {scenario_id!r}; "
+                "expected 'building_id/weather'."
+            )
+        if pair not in pair_set:
+            missing_required.append(scenario_id)
+        elif pair not in chosen:
+            chosen.append(pair)
+    if missing_required:
+        raise ValueError(
+            "Required DAgger scenarios were not found in the scenario index: "
+            f"{missing_required}."
+        )
+    if len(chosen) > max_scenarios:
+        raise ValueError(
+            f"{len(chosen)} required scenarios exceed max_scenarios={max_scenarios}."
+        )
+    prefixes = tuple(weather.strip().lower() for weather in (priority_weathers or ()))
+    if any(not prefix for prefix in prefixes):
+        raise ValueError("priority_weathers entries must be non-empty.")
+
     if len(pairs) <= max_scenarios:
-        return list(pairs)
+        return sorted(pair_set)
+
     rng = np.random.default_rng(seed + round_index * 1009)
-    chosen = sorted(rng.choice(len(pairs), size=max_scenarios, replace=False).tolist())
-    return [pairs[index] for index in chosen]
+    if prefixes:
+        priority_pool = [
+            pair
+            for pair in pairs
+            if pair not in chosen and pair[1].lower().startswith(prefixes)
+        ]
+        priority_target = max(1, max_scenarios // 2)
+        priority_count = min(len(priority_pool), max(0, priority_target - len(chosen)))
+        if priority_count:
+            indices = rng.choice(
+                len(priority_pool), size=priority_count, replace=False
+            ).tolist()
+            chosen.extend(priority_pool[index] for index in indices)
+
+    remaining_pool = [pair for pair in pairs if pair not in chosen]
+    remaining_count = min(len(remaining_pool), max_scenarios - len(chosen))
+    if remaining_count:
+        indices = rng.choice(
+            len(remaining_pool), size=remaining_count, replace=False
+        ).tolist()
+        chosen.extend(remaining_pool[index] for index in indices)
+    return sorted(chosen)
+
+
+def _init_worker() -> None:
+    import torch
+
+    torch.set_num_threads(1)
 
 
 def _clip_action(
@@ -75,7 +147,9 @@ def _collect_dagger_scenario(task: dict[str, Any]) -> dict[str, Any]:
     """Roll out student+teacher with mixing beta; always record teacher labels."""
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
     os.environ["SMART_BUILDINGS_STUDENT_CHECKPOINT"] = str(task["checkpoint"])
-    os.environ["SMART_BUILDINGS_STUDENT_DEVICE"] = str(task.get("student_device", "cpu"))
+    os.environ["SMART_BUILDINGS_STUDENT_DEVICE"] = str(
+        task.get("student_device", "cpu")
+    )
 
     from smart_buildings.baselines.transfer_policy import TransferPolicy
     from smart_buildings.evaluate import (
@@ -197,7 +271,8 @@ def _collect_shard(
         if max_workers == 1 or len(tasks) == 1:
             return [_collect_dagger_scenario(task) for task in tasks]
         with concurrent.futures.ProcessPoolExecutor(
-            max_workers=min(max_workers, len(tasks))
+            max_workers=min(max_workers, len(tasks)),
+            initializer=_init_worker,
         ) as executor:
             return list(executor.map(_collect_dagger_scenario, tasks))
 
@@ -233,6 +308,13 @@ def run_collect(args: argparse.Namespace) -> Path:
         max_scenarios=args.max_scenarios,
         seed=args.seed,
         round_index=args.round,
+        priority_weathers=args.priority_weathers,
+        required_scenarios=args.required_scenarios,
+    )
+    print(
+        f"[DAgger] Selected {len(selected_pairs)} scenarios: "
+        f"{[f'{building}/{weather}' for building, weather in selected_pairs]}",
+        flush=True,
     )
     shard_pairs = select_shard(selected_pairs, args.shard_index, args.total_shards)
     if not shard_pairs:
@@ -245,7 +327,9 @@ def run_collect(args: argparse.Namespace) -> Path:
         if args.run_id.endswith(f"_r{args.round}")
         else f"{args.run_id}_r{args.round}"
     )
-    output_dir = args.output_dir or (Path("data") / args.owner.lower() / "dagger" / f"r{args.round}")
+    output_dir = args.output_dir or (
+        Path("data") / args.owner.lower() / "dagger" / f"r{args.round}"
+    )
     archive_path = (
         output_dir
         / f"dagger_{round_run_id}_{args.owner.lower()}_{args.session_id}_s{args.shard_index}of{args.total_shards}.npz"
@@ -286,6 +370,7 @@ def run_collect(args: argparse.Namespace) -> Path:
             "beta": args.beta,
             "seed": args.seed,
             "split": "train",
+            "quota_cycle": args.quota_cycle,
             "teacher_version": "multi_teacher_oracle",
             "init_checkpoint": str(args.checkpoint),
             "shard_index": args.shard_index,
@@ -319,18 +404,23 @@ def run_collect(args: argparse.Namespace) -> Path:
 def run_train(args: argparse.Namespace) -> Path:
     import torch
 
-    from src.training.train_distill import _load_checkpoint, train as train_distill
+    from src.training.train_distill import _load_checkpoint
+    from src.training.train_distill import train as train_distill
 
     if not re.fullmatch(r"[a-z0-9_]+", args.run_id):
         raise ValueError("run_id must contain only lowercase letters, digits, and '_'.")
     if args.round <= 0:
         raise ValueError("--round must be positive.")
+    if args.init_checkpoint is not None and args.resume_from is not None:
+        raise ValueError("Use either --init-checkpoint or --resume-from, not both.")
 
     round_run_id = (
         args.run_id
         if args.run_id.endswith(f"_r{args.round}")
         else f"{args.run_id}_r{args.round}"
     )
+    resolved_owner = (args.owner or "tv2").lower()
+    resolved_seed = 17 if args.seed is None else int(args.seed)
     if args.config is not None:
         if not args.config.is_file():
             raise FileNotFoundError(f"Training config not found: {args.config}")
@@ -340,8 +430,8 @@ def run_train(args: argparse.Namespace) -> Path:
             raise TypeError("Training config must contain a YAML mapping.")
     else:
         config = {
-            "owner": args.owner.lower(),
-            "seed": args.seed,
+            "owner": resolved_owner,
+            "seed": resolved_seed,
             "quota_cycle": "cycle_2_d6_d10",
             "data": {"history_size": 16},
             "model": {},
@@ -377,6 +467,8 @@ def run_train(args: argparse.Namespace) -> Path:
         config["owner"] = args.owner.lower()
     if args.seed is not None:
         config["seed"] = int(args.seed)
+    config.setdefault("owner", "tv2")
+    config.setdefault("seed", 17)
     training_cfg = config.setdefault("training", {})
     if args.epochs is not None:
         training_cfg["epochs"] = int(args.epochs)
@@ -427,8 +519,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--scenario-index", type=Path, default=DEFAULT_SCENARIO_INDEX
     )
     collect_parser.add_argument("--max-scenarios", type=int, default=16)
+    collect_parser.add_argument(
+        "--priority-weathers",
+        nargs="*",
+        default=["fairbanks"],
+        help="Weather ID prefixes to include preferentially.",
+    )
+    collect_parser.add_argument(
+        "--required-scenarios",
+        nargs="*",
+        default=[],
+        help="Required building/weather IDs; missing IDs or a cap overflow fail.",
+    )
     collect_parser.add_argument("--steps", type=int, default=8640)
     collect_parser.add_argument("--seed", type=int, default=17)
+    collect_parser.add_argument(
+        "--quota-cycle",
+        choices=sorted(VALID_QUOTA_CYCLES),
+        default="cycle_1_d1_d5",
+    )
     collect_parser.add_argument("--workers", type=int, default=4)
     collect_parser.add_argument("--fallback-workers", type=int, default=2)
     collect_parser.add_argument("--output-dir", type=Path, default=None)
@@ -443,8 +552,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--dataset-paths", nargs="+", required=True)
     train_parser.add_argument("--init-checkpoint", type=Path, default=None)
     train_parser.add_argument("--output-dir", type=Path, default=None)
-    train_parser.add_argument("--owner", default="tv2")
-    train_parser.add_argument("--seed", type=int, default=17)
+    train_parser.add_argument("--owner", default=None)
+    train_parser.add_argument("--seed", type=int, default=None)
     train_parser.add_argument("--epochs", type=int, default=None)
     train_parser.add_argument("--batch-size", type=int, default=None)
     train_parser.add_argument("--learning-rate", type=float, default=None)
