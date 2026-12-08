@@ -365,14 +365,15 @@ def test_distillation_writes_best_last_history_and_manifest(tmp_path):
     assert (tmp_path / "artifacts" / "manifests" / f"{run_id}.json").is_file()
 
 
-def test_attention_pe_model_config_preserves_history_size():
+@pytest.mark.parametrize("arch_type", ["attention_pe", "attention_pe_ctx"])
+def test_attention_pe_model_config_preserves_history_size(arch_type: str):
     from src.models.policy_net import build_model
 
     model = build_model(
         {
             "data": {"history_size": 4},
             "model": {
-                "arch_type": "attention_pe",
+                "arch_type": arch_type,
                 "hidden_dim": 16,
                 "num_layers": 1,
                 "num_heads": 4,

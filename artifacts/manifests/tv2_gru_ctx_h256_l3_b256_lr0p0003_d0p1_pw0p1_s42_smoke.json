@@ -1,0 +1,78 @@
+{
+  "run_id": "tv2_gru_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s42_smoke",
+  "timestamp_utc": "2026-12-08T10:26:47.147198+00:00",
+  "owner": "tv2",
+  "task": "benchmark_smoke",
+  "round": 0,
+  "stage": "benchmark",
+  "arch": "transfer",
+  "status": "completed",
+  "git_commit_hash": "f870c25-dirty",
+  "seed": 0,
+  "split": "smoke_test",
+  "audit_overlap_count": 2,
+  "building_ids": [
+    "building_train_1",
+    "building_train_8"
+  ],
+  "scenario_ids": [
+    "building_train_1/fairbanks_1",
+    "building_train_8/phoenix_4"
+  ],
+  "total_episodes": 2,
+  "total_steps": 576,
+  "feature_schema_version": "v1_kelvin_zscore_map",
+  "teacher_version": "transfer",
+  "model_version": "none",
+  "resume_from": null,
+  "compute": {
+    "quota_cycle": "cycle_1_d1_d5",
+    "accelerator": "CPU",
+    "gpu_name": "None",
+    "active_gpu_count": 0,
+    "max_cuda_mem_mb": 0.0,
+    "wall_time_minutes": 0.947,
+    "estimated_gpu_hours": 0.0
+  },
+  "metrics": {
+    "summary_by_policy": {
+      "transfer": {
+        "unique_scenarios": 2,
+        "mean": 0.002522,
+        "median": 0.002522,
+        "worst": 0.003397,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 49.7508,
+        "reference_baselines": {
+          "pid_water": 0.18484,
+          "pid": 0.16854,
+          "fixed_setpoint": 0.1736,
+          "bang_bang": 0.29744
+        }
+      }
+    },
+    "runtime_profile": {
+      "cpu_count": 4,
+      "num_workers": 2,
+      "peak_ram_mb": 1049.96,
+      "nan_count": 0,
+      "avg_inference_ms_per_step": 49.7508
+    }
+  },
+  "config": {
+    "owner": "tv2",
+    "task": "benchmark_smoke",
+    "seed": 0,
+    "split": "smoke_test",
+    "quota_cycle": "cycle_1_d1_d5",
+    "device": "cpu",
+    "teacher_version": "transfer",
+    "model_version": "none",
+    "split_type": "smoke",
+    "steps_per_episode": 288,
+    "workers": 2,
+    "total_shards": 1,
+    "session_id": "smoke",
+    "shard_index": 0
+  }
+}

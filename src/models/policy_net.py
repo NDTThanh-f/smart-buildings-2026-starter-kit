@@ -40,7 +40,8 @@ class StudentPolicyNet(nn.Module):
     ``mlp_ctx`` and ``gru_ctx`` add masked cross-entity context at each timestep;
     ``gru_ctx`` also uses ``num_layers`` stacked recurrent cells.
     ``attention_pe`` adds a learned temporal position embedding to the attention
-    tokens before applying the spatio-temporal blocks.
+    tokens before applying the spatio-temporal blocks. ``attention_pe_ctx`` also
+    adds masked cross-entity context before attention.
     """
 
     def __init__(
@@ -63,6 +64,7 @@ class StudentPolicyNet(nn.Module):
         if architecture not in {
             "attention",
             "attention_pe",
+            "attention_pe_ctx",
             "gru",
             "mlp",
             "gru_ctx",
@@ -73,8 +75,10 @@ class StudentPolicyNet(nn.Module):
             raise ValueError("hidden_dim and num_layers must be positive.")
         if not 0.0 <= dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
-        if architecture == "attention_pe" and max_history <= 0:
-            raise ValueError("max_history must be positive for attention_pe.")
+        if architecture in {"attention_pe", "attention_pe_ctx"} and max_history <= 0:
+            raise ValueError(
+                f"max_history must be positive for {architecture}."
+            )
 
         self.arch_type = architecture
         self.hidden_dim = hidden_dim
@@ -89,13 +93,13 @@ class StudentPolicyNet(nn.Module):
         self.entity_type_embedding = nn.Parameter(torch.empty(3, hidden_dim))
         nn.init.normal_(self.entity_type_embedding, std=0.02)
 
-        if architecture in {"gru_ctx", "mlp_ctx"}:
+        if architecture in {"gru_ctx", "mlp_ctx", "attention_pe_ctx"}:
             self.context_projection = nn.Linear(hidden_dim * 5, hidden_dim)
-        if architecture == "attention_pe":
+        if architecture in {"attention_pe", "attention_pe_ctx"}:
             self.temporal_pos_embedding = nn.Parameter(
                 torch.zeros(1, max_history, 1, hidden_dim)
             )
-        if architecture in {"attention", "attention_pe"}:
+        if architecture in {"attention", "attention_pe", "attention_pe_ctx"}:
             self.blocks = nn.ModuleList(
                 [
                     SpatioTemporalAttentionBlock(hidden_dim, num_heads, dropout)
@@ -144,7 +148,7 @@ class StudentPolicyNet(nn.Module):
         tokens = torch.cat((zone_tokens, ahu_tokens, plant_tokens), dim=2)
         valid = torch.cat((zone_valid, ahu_valid, plant_valid), dim=2)
 
-        if self.arch_type == "attention_pe":
+        if self.arch_type in {"attention_pe", "attention_pe_ctx"}:
             history_steps = tokens.shape[1]
             if history_steps > self.max_history:
                 raise ValueError(
@@ -153,10 +157,10 @@ class StudentPolicyNet(nn.Module):
                 )
             tokens = tokens + self.temporal_pos_embedding[:, -history_steps:]
 
-        if self.arch_type in {"gru_ctx", "mlp_ctx"}:
+        if self.arch_type in {"gru_ctx", "mlp_ctx", "attention_pe_ctx"}:
             tokens = self._add_cross_entity_context(tokens, valid, zones, ahus)
 
-        if self.arch_type in {"attention", "attention_pe"}:
+        if self.arch_type in {"attention", "attention_pe", "attention_pe_ctx"}:
             for block in self.blocks:
                 tokens = block(tokens, valid)
             final_tokens = tokens[:, -1]

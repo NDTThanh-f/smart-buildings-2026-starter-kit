@@ -7,7 +7,15 @@ from src.models.policy_net import StudentPolicyNet
 
 @pytest.mark.parametrize(
     "arch_type",
-    ["attention", "attention_pe", "gru", "mlp", "gru_ctx", "mlp_ctx"],
+    [
+        "attention",
+        "attention_pe",
+        "attention_pe_ctx",
+        "gru",
+        "mlp",
+        "gru_ctx",
+        "mlp_ctx",
+    ],
 )
 def test_student_policy_shapes_and_auxiliary_head(arch_type: str):
     model = StudentPolicyNet(
@@ -45,7 +53,15 @@ def test_student_policy_shapes_and_auxiliary_head(arch_type: str):
 
 @pytest.mark.parametrize(
     "arch_type",
-    ["attention", "attention_pe", "gru", "mlp", "gru_ctx", "mlp_ctx"],
+    [
+        "attention",
+        "attention_pe",
+        "attention_pe_ctx",
+        "gru",
+        "mlp",
+        "gru_ctx",
+        "mlp_ctx",
+    ],
 )
 def test_student_policy_handles_fully_padded_history_without_nan(
     arch_type: str,
@@ -69,7 +85,9 @@ def test_student_policy_handles_fully_padded_history_without_nan(
     assert all(torch.isfinite(output).all() for output in outputs)
 
 
-@pytest.mark.parametrize("arch_type", ["gru_ctx", "mlp_ctx"])
+@pytest.mark.parametrize(
+    "arch_type", ["gru_ctx", "mlp_ctx", "attention_pe_ctx"]
+)
 def test_context_architectures_exchange_information_between_entities(
     arch_type: str,
 ):
@@ -140,9 +158,12 @@ def test_gru_ctx_uses_configured_layers_and_ignores_left_padding_values():
     assert torch.allclose(baseline, changed)
 
 
-def test_attention_pe_uses_configured_history_and_rejects_longer_inputs():
+@pytest.mark.parametrize("arch_type", ["attention_pe", "attention_pe_ctx"])
+def test_attention_pe_uses_configured_history_and_rejects_longer_inputs(
+    arch_type: str,
+):
     model = StudentPolicyNet(
-        arch_type="attention_pe",
+        arch_type=arch_type,
         hidden_dim=8,
         num_layers=1,
         num_heads=2,
