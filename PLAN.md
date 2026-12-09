@@ -27,7 +27,7 @@
 
 Luồng phát triển tổ chức theo pipeline tuần tự có các **cổng quyết định (Decision Gates)** — chỉ mở khóa giai đoạn sau khi giai đoạn trước đạt chuẩn ổn định và cải thiện định lượng:
 
-| Baseline (baseline\_returns.json \+ v28\_base.py)  →  Multi-Teacher Oracle (V28Reactive & V28Lookahead độc lập, TV2)    →  Teacher Rollout \[TV2 chạy 1 lần dùng chung: 5 phiên CPU × 4w (\--total-shards 5, 12 tòa/phiên)\] \= 60 tòa nhà (\~518.400 bước, H=16) \+ manifest/\<run\_id\>.json    →  Student BC/Distillation \+ Aux Physics Head \[GPU chia đôi: TV1 Attention 10 runs \| TV2 GRU/MLP 10 runs\]    →  \[Cổng 1: BC rollout không crash & vượt overfit batch test\]  →  DAgger tối đa 4 rounds: r1 pilot → r2..r4 \[Độc lập từng nhánh: 4 phiên CPU × 4w (\--total-shards 4, 4 tòa/phiên) \+ train GPU\]    →  \[Cổng 2: proxy\_score\_6 cải thiện rõ rệt\]  →  Ensemble \[GPU: TV1 3 \+ TV2 3 candidates — trao đổi gói checkpoint tự mô tả .pt \+ model\_config.json\] (giữ Single Best làm fallback)    →  Đánh giá 3 mức (sàng lọc bằng proxy\_score\_6 \[2 phiên CPU × 4w\]; xác nhận candidate chốt bằng val\_score\_30 \[5 phiên CPU × 4w\]; public\_lb\_score)  →  final\_submission\_offline.ipynb |
+| Baseline (baseline\_returns.json \+ v28\_base.py)  →  Multi-Teacher Oracle (V28Reactive & V28Lookahead độc lập, TV2)    →  Teacher Rollout \[TV2 chạy 1 lần dùng chung: 5 phiên CPU × 4w (\--total-shards 5, 12 tòa/phiên)\] \= 60 tòa nhà (\~518.400 bước, H=16) \+ manifest/\<run\_id\>.json    →  Student BC/Distillation \+ Aux Physics Head \[GPU chia đôi: TV1 Attention 10 runs \| TV2 GRU/MLP 10 runs\]    →  \[Cổng 1: BC rollout không crash & vượt overfit batch test\]  →  DAgger tối đa 4 rounds: r1 pilot → r2..r4 \[Độc lập từng nhánh: 4 phiên CPU × 4w (\--total-shards 4, 4/4/4/3 scenario/shard) \+ train GPU\]    →  \[Cổng 2: proxy\_score\_6 cải thiện rõ rệt\]  →  Ensemble \[GPU: TV1 3 \+ TV2 3 candidates — trao đổi gói checkpoint tự mô tả .pt \+ model\_config.json\] (giữ Single Best làm fallback)    →  Đánh giá 3 mức (sàng lọc bằng proxy\_score\_6 \[2 phiên CPU × 4w\]; xác nhận candidate chốt bằng val\_score\_30 \[5 phiên CPU × 4w\]; public\_lb\_score)  →  final\_submission\_offline.ipynb |
 | :---- |
 
 **2.1. Multi-Teacher (TV2 — Tấn sở hữu trực tiếp & giải thích kỹ thuật)**
@@ -47,13 +47,13 @@ TV2 (Tấn) trực tiếp thiết kế, cài đặt và nắm vững cơ chế v
 
 **2.3. DAgger và Ensemble (Mở khóa có điều kiện)**
 
-• **Gate & Lịch chạy DAgger (Tổng cộng tối đa 4 rounds — r1 là pilot):** Chỉ mở khóa Cổng 1 khi Student BC rollout chạy hết 8.640 bước không crash và gọi được Multi-Teacher Oracle. Mỗi thành viên tự chạy độc lập cho nhánh kiến trúc của mình (TV1: Attention \| TV2: GRU/MLP, không chuyển .npz trung gian qua lại): tổng cộng tối đa 4 rounds, trong đó r1 là vòng pilot (beta \= 0.7) và mở rộng tối đa đến r4 theo lịch beta: 0.7 → 0.4 → 0.15 → 0.0 nếu proxy\_score\_6 tiếp tục cải thiện. Mỗi vòng rollout 16 tòa nhà trên 4 phiên CPU × 4w (\--total-shards 4, 4 tòa/phiên) \+ fine-tune GPU \+ chấm proxy\_score\_6 trên 2 phiên CPU × 4w (\--total-shards 2).
+• **Gate & Lịch chạy DAgger (Tổng cộng tối đa 4 rounds — r1 là pilot):** Chỉ mở khóa Cổng 1 khi Student BC rollout chạy hết 8.640 bước không crash và gọi được Multi-Teacher Oracle. Mỗi thành viên tự chạy độc lập cho nhánh kiến trúc của mình (TV1: Attention \| TV2: GRU/MLP, không chuyển .npz trung gian qua lại): tổng cộng tối đa 4 rounds, trong đó r1 là vòng pilot (beta \= 0.5; 15 scenario/2 shard); r2..r4 dùng lịch beta trong train_dagger.py: 0.2 → 0.0 → 0.0 nếu proxy\_score\_6 tiếp tục cải thiện. R2..r4 mỗi vòng rollout 15 scenario trên 4 phiên CPU × 4w (\--total-shards 4, 4/4/4/3 scenario/shard) \+ fine-tune GPU \+ chấm proxy\_score\_6 trên 2 phiên CPU × 4w (\--total-shards 2).
 
 • **Quy tắc lọc lượt nộp DAgger (Ngày 6–8, mã sub\<dd\>-\<n\>\_\*.ipynb):** Lọc lượt nộp theo đúng 3 mốc dưới đây (chấp nhận bỏ lượt nộp ngày nếu không có model mới vượt kỷ lục):
 
 | Mốc nộp (Ngày) | Tên Notebook Submission | Điều kiện lọc & Mục đích kiểm chứng |
 | :---- | :---- | :---- |
-| **Mốc 1: Nộp r1**(Pilot, beta \= 0.7)\[Ngày 6\] | sub06-1\_dagger\_r1\_attention.ipynbsub06-2\_dagger\_r1\_gru\_mlp.ipynb | Bắt buộc nộp 1 bản đầu tiên cho mỗi nhánh để xác nhận pipeline DAgger chạy ổn trên sandbox thực tế của Kaggle và đối chiếu trực tiếp với bản BC Chặng 2\. |
+| **Mốc 1: Nộp r1**(Pilot, beta \= 0.5)\[Ngày 6\] | sub06-1\_dagger\_r1\_attention.ipynbsub06-2\_dagger\_r1\_gru\_mlp.ipynb | Bắt buộc nộp 1 bản đầu tiên cho mỗi nhánh để xác nhận pipeline DAgger chạy ổn trên sandbox thực tế của Kaggle và đối chiếu trực tiếp với bản BC Chặng 2\. |
 | **Mốc 2: Nộp r2 / r3**(Chỉ nộp khi vượt kỷ lục)\[Ngày 7\] | sub07-1\_\<tag\>\_attention.ipynbsub07-2\_\<tag\>\_gru\_mlp.ipynb | Sau mỗi vòng, so proxy\_score\_6 với bản tốt nhất trước đó của chính nhánh mình — chỉ khi điểm tốt hơn rõ rệt mới đóng gói và bấm Submit; không vượt kỷ lục thì bỏ lượt nộp ngày đó. |
 | **Mốc 3: Bản chốt nhánh**(Single Best sau vòng cuối)\[Ngày 8\] | sub08-1\_single\_best\_attention.ipynbsub08-2\_single\_best\_gru\_mlp.ipynb | Kết thúc Chặng 3, mỗi người nộp checkpoint thắng cuộc của nhánh mình (chọn giữa BC và r1..r4 theo proxy\_score\_6, nếu bản này chưa được nộp ở bước trên) làm mốc đối chứng chính thức trước khi ghép Ensemble. |
 
@@ -193,7 +193,7 @@ Sinh synthetic environments đúng một lần (synthetic\_set.yaml) và phân p
 
 • **Lô dùng chung do TV2 chạy 1 lần:** 5 phiên CPU × 4w (\--total-shards 5, 12 tòa/phiên) cho rollout 60 tòa nhà và 5 phiên CPU × 4w (6 tòa/phiên) cho full\_30 baseline.
 
-• **Lô độc lập theo từng nhánh kiến trúc:** Mỗi người tự chạy độc lập cho nhánh của mình (không chuyển .npz qua lại; ở bước Ensemble trao đổi gói checkpoint .pt tự mô tả \+ model\_config.json \+ manifest\_public\_\<run\_id\>.json trong bundles/\<run\_id\>/): proxy\_6 dùng 2 phiên CPU × 4w (\--total-shards 2, 3 tòa/phiên), DAgger (tối đa 4 rounds, r1 pilot) dùng 4 phiên CPU × 4w (\--total-shards 4, 4 tòa/phiên \+ train GPU), và full\_30 xác nhận dùng 5 phiên CPU × 4w (\--total-shards 5, 6 tòa/phiên).
+• **Lô độc lập theo từng nhánh kiến trúc:** Mỗi người tự chạy độc lập cho nhánh của mình (không chuyển .npz qua lại; ở bước Ensemble trao đổi gói checkpoint .pt tự mô tả \+ model\_config.json \+ manifest\_public\_\<run\_id\>.json trong bundles/\<run\_id\>/): proxy\_6 dùng 2 phiên CPU × 4w (\--total-shards 2, 3 tòa/phiên), DAgger r1 pilot dùng 2 shard; r2-r4 dùng 4 phiên CPU × 4w (\--total-shards 4, 4/4/4/3 scenario/shard \+ train GPU), và full\_30 xác nhận dùng 5 phiên CPU × 4w (\--total-shards 5, 6 tòa/phiên).
 
 **7.1.3. Cây thư mục Shard, Quy ước Định danh & Mẫu tên file**
 
