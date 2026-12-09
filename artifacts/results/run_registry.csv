@@ -31,6 +31,8 @@ tv2_mt_full30_confirm_v1,0,tv2,benchmark,"v28_base,multi_teacher_oracle",val,,,,
 tv2_proxy6_bc_gru_ctx_v1,0,tv2,benchmark,transfer,val,0.065219,0.029336,0.261938,0.0,artifacts/manifests/tv2_proxy6_bc_gru_ctx_v1.json,2026-12-07T19:09:56.348307+00:00
 tv2_proxy6_bc_gru_ctx_v2_s42,0,tv2,benchmark,transfer,val,0.031666,0.019986,0.102368,0.0,artifacts/manifests/tv2_proxy6_bc_gru_ctx_v2_s42.json,2026-12-08T11:58:11.491781+00:00
 tv2_proxy6_bc_mlp_ctx_v1,0,tv2,benchmark,transfer,val,0.100775,0.048428,0.343324,0.0,artifacts/manifests/tv2_proxy6_bc_mlp_ctx_v1.json,2026-12-07T19:09:44.929475+00:00
+tv2_proxy6_dagger_r1_gru_ctx_v1,0,tv2,benchmark,transfer,val,0.048659,0.0528,0.081887,0.0,artifacts/manifests/tv2_proxy6_dagger_r1_gru_ctx_v1.json,2026-12-09T13:25:59.134273+00:00
+tv2_proxy6_dagger_r1_gru_ctx_v2_v1,0,tv2,benchmark,transfer,val,0.042251,0.034648,0.099344,0.0,artifacts/manifests/tv2_proxy6_dagger_r1_gru_ctx_v2_v1.json,2026-12-09T13:26:02.456251+00:00
 tv2_proxy6_teachers_v1,0,tv2,benchmark,"v28_base,v28_reactive,v28_lookahead,multi_teacher_oracle",val,,,,0.0,artifacts/manifests/tv2_proxy6_teachers_v1.json,2026-12-06T11:44:54.920807+00:00
 tv2_gru_ctx_dagger_20261209b_r1,1,tv2,dagger,gru_ctx,train,,,,0.9436,artifacts/manifests/tv2_gru_ctx_dagger_20261209b_r1.json,2026-12-09T08:23:54.656589+00:00
 tv2_gru_ctx_v2_dagger_20261209b_r1,1,tv2,dagger,gru_ctx,train,,,,0.92,artifacts/manifests/tv2_gru_ctx_v2_dagger_20261209b_r1.json,2026-12-09T08:22:02.204319+00:00

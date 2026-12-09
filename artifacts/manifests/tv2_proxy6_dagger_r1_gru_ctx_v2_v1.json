@@ -1,0 +1,84 @@
+{
+  "run_id": "tv2_proxy6_dagger_r1_gru_ctx_v2_v1",
+  "timestamp_utc": "2026-12-09T13:26:02.456251+00:00",
+  "owner": "tv2",
+  "task": "benchmark_proxy_6",
+  "round": 0,
+  "stage": "benchmark",
+  "arch": "transfer",
+  "status": "completed",
+  "git_commit_hash": "eb11015-dirty",
+  "seed": 0,
+  "split": "val",
+  "audit_overlap_count": 6,
+  "building_ids": [
+    "building_train_1",
+    "building_train_2",
+    "building_train_4",
+    "building_train_5",
+    "building_train_7",
+    "building_train_8"
+  ],
+  "scenario_ids": [
+    "building_train_1/fairbanks_1",
+    "building_train_2/phoenix_6",
+    "building_train_4/denver_2",
+    "building_train_5/singapore_4",
+    "building_train_7/atlanta_8",
+    "building_train_8/phoenix_4"
+  ],
+  "total_episodes": 6,
+  "total_steps": 51840,
+  "feature_schema_version": "v1_kelvin_zscore_map",
+  "teacher_version": "transfer",
+  "model_version": "none",
+  "resume_from": null,
+  "compute": {
+    "quota_cycle": "cycle_1_d1_d5",
+    "accelerator": "CPU",
+    "gpu_name": "None",
+    "active_gpu_count": 0,
+    "max_cuda_mem_mb": 0.0,
+    "wall_time_minutes": 0.003,
+    "estimated_gpu_hours": 0.0
+  },
+  "metrics": {
+    "summary_by_policy": {
+      "transfer": {
+        "unique_scenarios": 6,
+        "mean": 0.042251,
+        "median": 0.034648,
+        "worst": 0.099344,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 85.0988,
+        "reference_baselines": {
+          "pid_water": 0.10863,
+          "pid": 0.12746,
+          "fixed_setpoint": 0.11007,
+          "bang_bang": 0.25779
+        }
+      }
+    },
+    "runtime_profile": {
+      "cpu_count": 12,
+      "num_workers": 4,
+      "peak_ram_mb": 0.0,
+      "nan_count": 0,
+      "avg_inference_ms_per_step": 85.0988
+    }
+  },
+  "config": {
+    "owner": "tv2",
+    "task": "benchmark_proxy_6",
+    "seed": 0,
+    "split": "val",
+    "quota_cycle": "cycle_1_d1_d5",
+    "device": "cpu",
+    "teacher_version": "transfer",
+    "model_version": "none",
+    "split_type": "proxy_6",
+    "steps_per_episode": 8640,
+    "workers": 4,
+    "total_shards": 2
+  }
+}
