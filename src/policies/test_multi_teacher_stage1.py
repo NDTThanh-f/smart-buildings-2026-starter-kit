@@ -407,6 +407,32 @@ def test_oracle_copies_selected_teacher_history_without_sharing_arrays():
     assert np.array_equal(winner.history[-1]["reheat"], original)
 
 
+def test_oracle_records_student_command_in_both_teacher_histories():
+    meta = _dummy_metadata()
+    oracle = MultiTeacherOracle(meta)
+    obs = _dummy_obs(meta)
+    oracle.get_action_with_info(obs)
+    applied = {
+        "continuous_action": np.ones(9, dtype=np.float32),
+        "discrete_action": np.ones(2, dtype=np.int32),
+    }
+
+    oracle.record_executed_action(obs, applied, from_teacher=False)
+    reactive = oracle.reactive.history[-1]
+    lookahead = oracle.lookahead.history[-1]
+    for key in ("conductance", "supply", "reheat"):
+        assert np.all(reactive[key] > 0)
+        np.testing.assert_array_equal(reactive[key], lookahead[key])
+        assert not np.shares_memory(reactive[key], lookahead[key])
+    assert oracle.reactive.last_valve_max == oracle.lookahead.last_valve_max == 1.0
+
+    applied["discrete_action"].fill(0)
+    oracle.record_executed_action(obs, applied, from_teacher=False)
+    for teacher in (oracle.reactive, oracle.lookahead):
+        assert not teacher.history[-1]["conductance"].any()
+        assert not teacher.history[-1]["reheat"].any()
+
+
 def test_oracle_requires_three_percent_projected_cost_improvement(monkeypatch):
     oracle = MultiTeacherOracle(_dummy_metadata())
     oracle.lookahead.is_confirmed_empty = False

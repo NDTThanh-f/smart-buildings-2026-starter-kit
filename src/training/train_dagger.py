@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.training.collect_multiteacher_data import (
+    DAGGER_ARCHIVE_SCHEMA_VERSION,
     DEFAULT_SCENARIO_INDEX,
     DEFAULT_SCENARIOS_DIR,
     PARSER_METADATA_KEYS,
@@ -182,6 +183,8 @@ def _collect_dagger_scenario(task: dict[str, Any]) -> dict[str, Any]:
     observations: list[np.ndarray] = []
     continuous_actions: list[np.ndarray] = []
     discrete_actions: list[np.ndarray] = []
+    executed_continuous_actions: list[np.ndarray] = []
+    executed_discrete_actions: list[np.ndarray] = []
     rewards: list[float] = []
     selected_teachers: list[str] = []
     teacher_exec_steps = 0
@@ -203,10 +206,14 @@ def _collect_dagger_scenario(task: dict[str, Any]) -> dict[str, Any]:
         exec_action = teacher_action if use_teacher else student_action
         if use_teacher:
             teacher_exec_steps += 1
+        student.record_executed_action(exec_action)
+        teacher.record_executed_action(obs, exec_action, from_teacher=use_teacher)
 
         observations.append(np.asarray(obs, dtype=np.float32).copy())
         continuous_actions.append(teacher_action["continuous_action"].copy())
         discrete_actions.append(teacher_action["discrete_action"].copy())
+        executed_continuous_actions.append(exec_action["continuous_action"].copy())
+        executed_discrete_actions.append(exec_action["discrete_action"].copy())
         selected_teachers.append(str(info["selected_teacher"]))
 
         obs, reward, terminated, truncated, _ = tracker.step(exec_action)
@@ -239,6 +246,8 @@ def _collect_dagger_scenario(task: dict[str, Any]) -> dict[str, Any]:
         "observations": np.stack(observations),
         "continuous_actions": np.stack(continuous_actions),
         "discrete_actions": np.stack(discrete_actions),
+        "executed_continuous_actions": np.stack(executed_continuous_actions),
+        "executed_discrete_actions": np.stack(executed_discrete_actions),
         "rewards": np.asarray(rewards, dtype=np.float32),
         "selected_teachers": np.asarray(selected_teachers, dtype="U16"),
     }
@@ -353,6 +362,7 @@ def run_collect(args: argparse.Namespace) -> Path:
         shard_index=args.shard_index,
         total_shards=args.total_shards,
         steps_per_episode=args.steps,
+        schema_version=DAGGER_ARCHIVE_SCHEMA_VERSION,
     )
     _write_archive(archive_path, payload, overwrite=args.overwrite)
 
@@ -372,6 +382,7 @@ def run_collect(args: argparse.Namespace) -> Path:
             "split": "train",
             "quota_cycle": args.quota_cycle,
             "teacher_version": "multi_teacher_oracle",
+            "feature_schema_version": "raw_observation_action_v2",
             "init_checkpoint": str(args.checkpoint),
             "shard_index": args.shard_index,
             "total_shards": args.total_shards,

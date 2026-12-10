@@ -200,6 +200,12 @@ class TransferPolicy:
             return self.policy.get_action(obs)
         return self._get_student_action(obs)
 
+    def record_executed_action(self, action: Mapping[str, np.ndarray]) -> None:
+        """Use the applied action as the history input during mixed rollouts."""
+        if self.student is None:
+            raise RuntimeError("Student policy is not initialized.")
+        self.student["previous_action"] = action
+
     def _load_student(
         self,
         checkpoint_path: Path,

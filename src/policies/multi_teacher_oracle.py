@@ -712,6 +712,117 @@ class MultiTeacherOracle:
         }
         return chosen_action, info
 
+    def record_executed_action(
+        self,
+        obs: np.ndarray,
+        action: Mapping[str, np.ndarray],
+        *,
+        from_teacher: bool,
+    ) -> None:
+        """Update the thermal history when a mixed rollout applies an action."""
+        model = self.reactive
+        continuous = action["continuous_action"]
+        discrete = action["discrete_action"]
+        valve_limits = model._normalization_limits(
+            "reheat_valve_percentage_command", 0.0, 1.0
+        )
+        valves = np.clip(
+            model._decode_action(continuous[model.valve_indices], valve_limits),
+            0.0,
+            1.0,
+        )
+        last_valve_max = float(valves.max(initial=0.0))
+        for teacher in (self.reactive, self.lookahead):
+            teacher.last_valve_max = last_valve_max
+        if from_teacher:
+            return  # get_action_with_info already recorded the selected teacher.
+
+        # Reconstruct the inputs to V28's thermal proxy from the student command.
+        # Keep the pre-transition weather, mode and slow temperature in each history.
+        outside = model.history[-1]["outside"]
+        temperatures = model._zone_temperatures(obs)
+        max_flow = np.full(model.n_zones, 2.0)
+        valid = model.zone_flow_obs >= 0
+        observed_flow = obs[model.zone_flow_obs[valid]]
+        max_flow[valid] = np.where(
+            np.isfinite(observed_flow) & (observed_flow > 0.0), observed_flow, 2.0
+        )
+        max_flow = np.clip(max_flow, 0.01, 100.0)
+        damper_limits = model._normalization_limits(
+            "supply_air_damper_percentage_command", 0.0, 1.0
+        )
+        dampers = np.clip(
+            model._decode_action(continuous[model.damper_indices], damper_limits),
+            model.MIN_DAMPER,
+            1.0,
+        )
+        supply = outside.copy()
+        conductance = np.zeros(model.n_zones)
+        for i, (ahu_id, group) in enumerate(zip(model.ahu_ids, model.groups)):
+            if not group.size or not discrete[i]:
+                continue
+            sat = model._decode_action(
+                continuous[model.temp_indices[i]],
+                model._normalization_limits(
+                    f"{ahu_id}_supply_air_temperature_setpoint", 285.0, 305.0
+                ),
+            )
+            pressure = model._decode_action(
+                continuous[model.pressure_indices[i]],
+                model._normalization_limits(
+                    f"{ahu_id}_supply_air_static_pressure_setpoint",
+                    0.0,
+                    model.DESIGN_PRESSURE,
+                ),
+            )
+            recirc = model._decode_action(
+                continuous[model.recirculation_indices[i]],
+                model._normalization_limits(
+                    f"{ahu_id}_recirculation_percentage_command", 0.0, 1.0
+                ),
+            )
+            recirc = np.clip(recirc, 0.0, model.MAX_RECIRCULATION)
+            inside = np.average(temperatures[group], weights=model.zone_area[group])
+            supply[group] = min(
+                float(sat), recirc * inside + (1.0 - recirc) * outside[group[0]]
+            )
+            pressure = np.clip(pressure, model.MIN_PRESSURE, model.DESIGN_PRESSURE)
+            conductance[group] = (
+                model.AIR_CAPACITY
+                * max_flow[group]
+                * dampers[group]
+                * np.sqrt(pressure / model.DESIGN_PRESSURE)
+            )
+
+        reheat = np.zeros(model.n_zones)
+        if (
+            len(discrete) > model.num_ahus
+            and discrete[-1]
+            and len(model.pressure_indices) > model.num_ahus
+        ):
+            pressure = model._decode_action(
+                continuous[model.pressure_indices[-1]],
+                model._normalization_limits(
+                    "differential_pressure_setpoint", 0.0, 20.0
+                ),
+            )
+            water = model._temperature(
+                obs, model.water_sensor, "supply_water_temperature_sensor", 340.0
+            )
+            reheat = np.minimum(
+                model.WATER_VALVE_CAPACITY
+                * np.sqrt(np.clip(pressure, 0.0, 20.0))
+                * valves
+                * np.maximum(water - supply, 0.0),
+                conductance * np.maximum(model.MAX_DISCHARGE_K - supply, 0.0),
+            )
+        for teacher in (self.reactive, self.lookahead):
+            teacher.history[-1].update(
+                conductance=conductance.copy(),
+                supply=supply.copy(),
+                reheat=reheat.copy(),
+            )
+
     def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
         action, _ = self.get_action_with_info(obs)
         return action

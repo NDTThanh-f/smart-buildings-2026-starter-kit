@@ -27,6 +27,8 @@ from src.utils.sharding import select_shard
 DEFAULT_SCENARIOS_DIR = Path("data/synthetic_scenarios")
 DEFAULT_OUTPUT_DIR = Path("data/rollouts")
 DEFAULT_SCENARIO_INDEX = DEFAULT_SCENARIOS_DIR / "synthetic_set.yaml"
+BC_ARCHIVE_SCHEMA_VERSION = 1
+DAGGER_ARCHIVE_SCHEMA_VERSION = 2
 PARSER_METADATA_KEYS = (
     "n_continuous_action",
     "n_discrete_action",
@@ -279,9 +281,11 @@ def _build_archive_payload(
     shard_index: int,
     total_shards: int,
     steps_per_episode: int,
+    *,
+    schema_version: int = BC_ARCHIVE_SCHEMA_VERSION,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "schema_version": np.asarray(1, dtype=np.int32),
+        "schema_version": np.asarray(schema_version, dtype=np.int32),
         "run_id": np.asarray(run_id),
         "owner": np.asarray(owner),
         "session_id": np.asarray(session_id),
@@ -307,15 +311,18 @@ def _build_archive_payload(
             )
         ),
     }
+    array_keys = (
+        "observations",
+        "continuous_actions",
+        "discrete_actions",
+        "rewards",
+        "selected_teachers",
+    )
+    if schema_version == DAGGER_ARCHIVE_SCHEMA_VERSION:
+        array_keys += ("executed_continuous_actions", "executed_discrete_actions")
     for episode_index, episode in enumerate(episodes):
         prefix = f"episode_{episode_index:03d}_"
-        for key in (
-            "observations",
-            "continuous_actions",
-            "discrete_actions",
-            "rewards",
-            "selected_teachers",
-        ):
+        for key in array_keys:
             payload[prefix + key] = episode[key]
     return payload
 

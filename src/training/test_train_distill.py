@@ -13,6 +13,7 @@ from src.features.graph_parser import (
     ZONE_FEATURE_NAMES,
 )
 from src.models.policy_net import StudentPolicyNet
+from src.training.collect_multiteacher_data import _build_archive_payload
 from src.training.train_distill import (
     EpisodeFeatures,
     _BatchCollator,
@@ -157,6 +158,48 @@ def _feature_episode(scenario_id: str) -> EpisodeFeatures:
         discrete_actions=np.zeros((1, 2), dtype=np.float32),
         discrete_action_mask=np.ones((1, 2), dtype=np.bool_),
     )
+
+
+def test_dagger_archive_separates_executed_action_history_from_labels(tmp_path):
+    episode = _episode("building_0500/fairbanks_1", "building_0500")
+    episode.update(
+        weather="fairbanks_1",
+        steps=2,
+        total_reward=0.0,
+        selected_teacher_counts={"reactive": 2},
+        rewards=np.zeros(2),
+        selected_teachers=np.array(["reactive", "reactive"]),
+        executed_continuous_actions=np.full((2, 8), 0.5, dtype=np.float32),
+        executed_discrete_actions=np.ones((2, 2), dtype=np.int32),
+    )
+    archive = tmp_path / "dagger_r1.npz"
+    payload = _build_archive_payload(
+        [episode],
+        "tv1_dagger_attention_r1",
+        "tv1",
+        "k0",
+        0,
+        1,
+        2,
+        schema_version=2,
+    )
+    np.savez(archive, **payload)
+    (encoded,) = load_rollout_archives(archive)
+    np.testing.assert_array_equal(encoded.x_zone[1, 0, -2:], [0.5, 0.5])
+    np.testing.assert_array_equal(encoded.x_ahu[1, 0, -3:], [0.5, 0.5, 0.5])
+    np.testing.assert_array_equal(encoded.x_plant[1, 0, -3:-1], [0.5, 0.5])
+    assert not encoded.zone_actions.any()
+    assert not encoded.discrete_actions.any()
+
+    del payload["episode_000_executed_continuous_actions"]
+    np.savez(archive, **payload)
+    with pytest.raises(ValueError, match="missing arrays.*executed_continuous_actions"):
+        load_rollout_archives(archive)
+
+    payload["schema_version"] = np.asarray(1)
+    np.savez(archive, **payload)
+    with pytest.raises(ValueError, match="Legacy DAgger archive"):
+        load_rollout_archives(archive)
 
 
 def _write_archive(path, episodes, total_shards=1, merged=False):

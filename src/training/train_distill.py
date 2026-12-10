@@ -32,6 +32,10 @@ from src.features.graph_parser import (
     BuildingGraphParser,
 )
 from src.models.policy_net import StudentPolicyNet, build_model
+from src.training.collect_multiteacher_data import (
+    BC_ARCHIVE_SCHEMA_VERSION,
+    DAGGER_ARCHIVE_SCHEMA_VERSION,
+)
 from src.utils.manifest import RunTimer, save_manifest
 
 FEATURE_SCHEMA_VERSION = "student_graph_v1"
@@ -108,11 +112,27 @@ def load_rollout_archives(dataset_path: Path) -> list[EpisodeFeatures]:
     shard_indices: set[int] = set()
     session_ids: set[str] = set()
     merged_archive: bool | None = None
+    archive_schema: int | None = None
     for archive_path in paths:
         with np.load(archive_path, allow_pickle=False) as archive:
-            if int(archive["schema_version"].item()) != 1:
+            schema_version = int(archive["schema_version"].item())
+            if schema_version not in (
+                BC_ARCHIVE_SCHEMA_VERSION,
+                DAGGER_ARCHIVE_SCHEMA_VERSION,
+            ):
                 raise ValueError(f"Unsupported rollout schema in {archive_path}.")
             shard_run_id = str(archive["run_id"].item())
+            if schema_version == BC_ARCHIVE_SCHEMA_VERSION and (
+                archive_path.name.startswith("dagger_") or "_dagger_" in shard_run_id
+            ):
+                raise ValueError(
+                    f"Legacy DAgger archive has no executed actions: {archive_path}. "
+                    "Collect the DAgger rollout again."
+                )
+            if archive_schema is not None and archive_schema != schema_version:
+                raise ValueError(f"Rollout shard schema mismatch in {archive_path}.")
+            archive_schema = schema_version
+            has_executed_actions = schema_version == DAGGER_ARCHIVE_SCHEMA_VERSION
             shard_owner = str(archive["owner"].item())
             shard_index = int(archive["shard_index"].item())
             shard_total = int(archive["total_shards"].item())
@@ -175,6 +195,11 @@ def load_rollout_archives(dataset_path: Path) -> list[EpisodeFeatures]:
                     "continuous_actions",
                     "discrete_actions",
                 )
+                if has_executed_actions:
+                    required += (
+                        "executed_continuous_actions",
+                        "executed_discrete_actions",
+                    )
                 missing = [key for key in required if prefix + key not in archive]
                 if missing:
                     raise ValueError(
@@ -193,6 +218,16 @@ def load_rollout_archives(dataset_path: Path) -> list[EpisodeFeatures]:
                         archive[prefix + "continuous_actions"]
                     ),
                     discrete_actions=np.asarray(archive[prefix + "discrete_actions"]),
+                    executed_continuous_actions=(
+                        archive[prefix + "executed_continuous_actions"]
+                        if has_executed_actions
+                        else None
+                    ),
+                    executed_discrete_actions=(
+                        archive[prefix + "executed_discrete_actions"]
+                        if has_executed_actions
+                        else None
+                    ),
                 )
                 if int(record.get("steps", episode.steps)) != episode.steps:
                     raise ValueError(
@@ -220,6 +255,9 @@ def _encode_episode(
     observations: np.ndarray,
     continuous_actions: np.ndarray,
     discrete_actions: np.ndarray,
+    *,
+    executed_continuous_actions: np.ndarray | None = None,
+    executed_discrete_actions: np.ndarray | None = None,
 ) -> EpisodeFeatures:
     if not building_id:
         raise ValueError(f"Episode {scenario_id} has no building_id.")
@@ -251,6 +289,25 @@ def _encode_episode(
             f"Episode {scenario_id} has discrete actions outside {{0, 1}}."
         )
 
+    history_actions = continuous_actions
+    if executed_continuous_actions is not None:
+        history_actions = _finite_array(
+            executed_continuous_actions, "executed_continuous_actions", ndim=2
+        )
+        if history_actions.shape != continuous_actions.shape or np.any(
+            np.abs(history_actions) > 1.0 + 1e-6
+        ):
+            raise ValueError(
+                f"Episode {scenario_id} has invalid executed continuous actions."
+            )
+    if executed_discrete_actions is not None and (
+        executed_discrete_actions.shape != discrete_actions.shape
+        or not np.all(np.isin(executed_discrete_actions, (0, 1)))
+    ):
+        raise ValueError(
+            f"Episode {scenario_id} has invalid executed discrete actions."
+        )
+
     zone_features: list[np.ndarray] = []
     ahu_features: list[np.ndarray] = []
     plant_features: list[np.ndarray] = []
@@ -268,7 +325,7 @@ def _encode_episode(
         )
     for step in range(steps):
         previous = (
-            None if step == 0 else {"continuous_action": continuous_actions[step - 1]}
+            None if step == 0 else {"continuous_action": history_actions[step - 1]}
         )
         tensors = parser.encode_step(observations[step], previous)
         zone_features.append(tensors.x_zone)
