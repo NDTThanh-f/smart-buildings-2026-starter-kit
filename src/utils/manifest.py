@@ -493,7 +493,7 @@ def rebuild_run_registry(
     rows: dict[tuple[str, int], dict[str, str]] = {}
     payload_by_key: dict[tuple[str, int], dict[str, Any]] = {}
 
-    for manifest_path in sorted(manifest_dir.glob("*.json"), key=lambda p: p.name):
+    for manifest_path in sorted(manifest_dir.rglob("*.json")):
         if manifest_path.name.startswith("data_audit_"):
             continue
         with manifest_path.open("r", encoding="utf-8") as f:
@@ -762,10 +762,10 @@ def save_manifest(
             except FileNotFoundError:
                 pass
 
-    rebuild_run_registry(
-        manifests_dir=out_path,
-        registry_path=out_path.parent / "results" / "run_registry.csv",
-    )
+    registry_manifests_dir = out_path
+    if out_path.parent.name == "manifests":
+        registry_manifests_dir = out_path.parent
+    rebuild_run_registry(manifests_dir=registry_manifests_dir)
 
     print(
         f"[Manifest] Saved {file_path} | commit={safe_payload['git_commit_hash']} | "

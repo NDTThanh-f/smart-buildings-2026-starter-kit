@@ -746,6 +746,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Merged per-scenario output CSV (default: artifacts/results/per_scenario_results.csv).",
     )
+    ap.add_argument(
+        "--manifest-dir",
+        type=Path,
+        default=DEFAULT_MANIFEST_DIR,
+        help="Directory for the merged run manifest (default: artifacts/manifests).",
+    )
     return ap
 
 
@@ -935,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         run_id=args.run_id,
         config=manifest_cfg,
         stats=manifest_stats,
-        out_dir=DEFAULT_MANIFEST_DIR,
+        out_dir=args.manifest_dir,
         overwrite=args.overwrite_manifest,
     )
     return 0

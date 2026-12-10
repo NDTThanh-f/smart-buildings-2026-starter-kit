@@ -30,9 +30,10 @@ def _manifest(run_id, owner, task, round_number=0, status="completed"):
 
 def test_rebuild_registry_writes_fixed_columns_and_sort(tmp_path):
     manifests_dir = tmp_path / "manifests"
-    manifests_dir.mkdir()
+    archived_dagger_dir = manifests_dir / "old_dagger"
+    archived_dagger_dir.mkdir(parents=True)
 
-    (manifests_dir / "z.json").write_text(
+    (archived_dagger_dir / "z.json").write_text(
         json.dumps(_manifest("tv1_attn_dagger01", "TV1", "dagger_r1", 1)),
         encoding="utf-8",
     )
@@ -69,6 +70,7 @@ def test_rebuild_registry_writes_fixed_columns_and_sort(tmp_path):
     assert rows[0]["round"] == "1"
     assert rows[0]["mean_score"] == "1.25"
     assert rows[0]["estimated_gpu_hours"] == "2.5"
+    assert "/old_dagger/z.json" in rows[0]["manifest_path"]
 
 
 def test_rebuild_registry_leaves_scores_blank_when_unscored(tmp_path):
