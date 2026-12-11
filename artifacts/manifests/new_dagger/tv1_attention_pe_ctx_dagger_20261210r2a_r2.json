@@ -203,7 +203,7 @@
     "device": "cuda",
     "status": "completed",
     "feature_schema_version": "student_graph_v1",
-    "init_checkpoint": "/kaggle/input/datasets/ndtthanh/dagger-r1-attn-pe-ctx-output-data/checkpoints/tv1_attention_pe_ctx_dagger_20261209a_r1/best.pt",
+    "init_checkpoint": "/kaggle/input/datasets/ndtthanh/dagger-r1-attn-pe-ctx-output-data/checkpoints/tv1_attention_pe_ctx_dagger_20261210a_r1/best.pt",
     "resume_from": null,
     "model_config": {
       "arch_type": "attention_pe_ctx",

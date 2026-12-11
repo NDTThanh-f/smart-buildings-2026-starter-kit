@@ -169,7 +169,7 @@
     "best_validation_loss": 0.00988005544825312,
     "overfit_gate_initial_loss": 0.03161242976784706,
     "overfit_gate_final_loss": 0.030018480494618416,
-    "history_csv": "/kaggle/working/dagger_train_artifacts/checkpoints/tv1_attention_pe_ctx_dagger_20261209a_r1/history.csv",
+    "history_csv": "/kaggle/working/dagger_train_artifacts/checkpoints/tv1_attention_pe_ctx_dagger_20261210a_r1/history.csv",
     "use_amp": true,
     "skipped_amp_updates": 3
   },

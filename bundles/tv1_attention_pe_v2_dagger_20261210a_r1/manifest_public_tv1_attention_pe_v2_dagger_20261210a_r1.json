@@ -1,0 +1,28 @@
+{
+  "run_id": "tv1_attention_pe_v2_dagger_20261210a_r1",
+  "timestamp_utc": "2026-12-10T17:23:23.486090+00:00",
+  "owner": "tv1",
+  "task": "train_dagger",
+  "round": 1,
+  "stage": "dagger",
+  "arch": "attention_pe",
+  "status": "completed",
+  "git_commit_hash": "0e7fe14",
+  "seed": 42,
+  "split": "train",
+  "audit_overlap_count": 0,
+  "total_episodes": 75,
+  "total_steps": 648000,
+  "feature_schema_version": "student_graph_v1",
+  "teacher_version": "multi_teacher_oracle",
+  "model_version": "student_attention_pe_v1",
+  "compute": {
+    "quota_cycle": "cycle_2_d6_d10",
+    "accelerator": "GPU (Tesla T4 x1)",
+    "gpu_name": "Tesla T4",
+    "active_gpu_count": 1,
+    "max_cuda_mem_mb": 2926.3,
+    "wall_time_minutes": 61.672,
+    "estimated_gpu_hours": 1.0279
+  }
+}
