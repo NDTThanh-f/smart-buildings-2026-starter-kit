@@ -1,0 +1,9 @@
+{
+  "run_id": "tv1_attention_pe_ctx_dagger_20261210r2a_r2",
+  "arch_type": "attention_pe_ctx",
+  "hidden_dim": 128,
+  "num_layers": 2,
+  "num_heads": 4,
+  "dropout": 0.1,
+  "max_history": 16
+}

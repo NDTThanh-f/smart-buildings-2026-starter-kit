@@ -1,0 +1,8 @@
+{
+  "run_id": "tv1_attention_v2_dagger_20261210r2a_r2",
+  "arch_type": "attention",
+  "hidden_dim": 128,
+  "num_layers": 2,
+  "num_heads": 4,
+  "dropout": 0.1
+}
