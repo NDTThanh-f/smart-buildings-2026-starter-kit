@@ -1,0 +1,101 @@
+{
+  "run_id": "tv1_ensemble_eval_proxy_6_gru_r2_80_20_a",
+  "timestamp_utc": "2026-12-11T14:51:08.714515+00:00",
+  "owner": "tv1",
+  "task": "benchmark_proxy_6",
+  "round": 0,
+  "stage": "benchmark",
+  "arch": "ensemble",
+  "status": "completed",
+  "git_commit_hash": "170c51a",
+  "seed": 0,
+  "split": "val",
+  "audit_overlap_count": 6,
+  "building_ids": [
+    "building_train_1",
+    "building_train_2",
+    "building_train_4",
+    "building_train_5",
+    "building_train_7",
+    "building_train_8"
+  ],
+  "scenario_ids": [
+    "building_train_1/fairbanks_1",
+    "building_train_2/phoenix_6",
+    "building_train_4/denver_2",
+    "building_train_5/singapore_4",
+    "building_train_7/atlanta_8",
+    "building_train_8/phoenix_4"
+  ],
+  "total_episodes": 6,
+  "total_steps": 51840,
+  "feature_schema_version": "v1_kelvin_zscore_map",
+  "teacher_version": "ensemble",
+  "model_version": "none",
+  "resume_from": null,
+  "compute": {
+    "quota_cycle": "cycle_2_d6_d10",
+    "accelerator": "CPU",
+    "gpu_name": "None",
+    "active_gpu_count": 0,
+    "max_cuda_mem_mb": 0.0,
+    "wall_time_minutes": 0.001,
+    "estimated_gpu_hours": 0.0
+  },
+  "metrics": {
+    "summary_by_policy": {
+      "ensemble": {
+        "unique_scenarios": 6,
+        "mean": 0.020931,
+        "median": 0.014472,
+        "worst": 0.055373,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 133.536,
+        "reference_baselines": {
+          "pid_water": 0.10863,
+          "pid": 0.12746,
+          "fixed_setpoint": 0.11007,
+          "bang_bang": 0.25779
+        }
+      }
+    },
+    "runtime_profile": {
+      "cpu_count": 4,
+      "num_workers": 4,
+      "peak_ram_mb": 0.0,
+      "nan_count": 0,
+      "avg_inference_ms_per_step": 133.536
+    }
+  },
+  "config": {
+    "owner": "tv1",
+    "task": "benchmark_proxy_6",
+    "seed": 0,
+    "split": "val",
+    "quota_cycle": "cycle_2_d6_d10",
+    "device": "cpu",
+    "teacher_version": "ensemble",
+    "model_version": "none",
+    "split_type": "proxy_6",
+    "steps_per_episode": 8640,
+    "workers": 4,
+    "total_shards": 2,
+    "student_policy": {
+      "policy_id": "ensemble",
+      "members": [
+        {
+          "run_id": "tv1_attention_v2_dagger_20261210a_r1",
+          "sha256": "a341702a73649075cdad205295e47c93237fe798f7dc8dec6a7f91017590a7be",
+          "weight": 80.0
+        },
+        {
+          "run_id": "tv2_gru_ctx_v2_dagger_20261210r2a_r2",
+          "sha256": "c0ba90596979fe6788c55b00941c3c3266bd4536212d5e8696edd3c3d226344a",
+          "weight": 20.0
+        }
+      ],
+      "discrete_member": 0,
+      "evaluation_commit": "e622f44"
+    }
+  }
+}
