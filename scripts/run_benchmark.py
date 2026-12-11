@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -37,7 +38,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.utils.manifest import VAL_BUILDING_IDS, RunTimer, save_manifest
+from src.utils.manifest import (
+    VAL_BUILDING_IDS,
+    RunTimer,
+    get_git_commit_hash,
+    save_manifest,
+)
 from src.utils.sharding import select_shard
 
 # Fixed 6-scenario Proxy set covering all 6 validation buildings and all 5 weather stations.
@@ -135,9 +141,66 @@ def _resolve_policy_class(policy_id: str) -> type[Any]:
 
     available = sorted(
         set(POLICY_MAP.keys())
-        | {"v28_base", "v28_reactive", "v28_lookahead", "multi_teacher_oracle"}
+        | {"v28_base", "v28_reactive", "v28_lookahead", "multi_teacher_oracle", "ensemble"}
     )
     raise ValueError(f"Unknown policy_id '{policy_id}'. Available: {available}")
+
+
+def load_student_config(
+    path: Path, policy_id: str
+) -> tuple[list[Path], dict[str, Any]]:
+    """Validate the member bundles and record identities independently of mount paths."""
+    import torch
+
+    config = json.loads(path.read_text(encoding="utf-8"))
+    members = config["members"]
+    ensemble = policy_id == "ensemble"
+    valid_member_counts = (2, 3) if ensemble else (1,)
+    if not isinstance(members, list) or len(members) not in valid_member_counts:
+        raise ValueError(f"Invalid member count for policy {policy_id!r}.")
+    discrete_member = config.get("discrete_member", 0)
+    if type(discrete_member) is not int or not 0 <= discrete_member < len(members):
+        raise ValueError("discrete_member must be a valid integer member index.")
+
+    checkpoints = []
+    identities = []
+    for member in members:
+        checkpoint_path = (path.parent / member["checkpoint"]).resolve(strict=True)
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        run_id = checkpoint.get("run_id") if isinstance(checkpoint, dict) else None
+        if not isinstance(run_id, str) or not re.fullmatch(r"[a-z0-9_]+", run_id):
+            raise ValueError(f"Invalid checkpoint run_id in {checkpoint_path}.")
+        if ensemble:
+            bundle = checkpoint_path.parent
+            config_path = bundle / "model_config.json"
+            manifest_path = bundle / f"manifest_public_{run_id}.json"
+            bundle_config = json.loads(config_path.read_text(encoding="utf-8"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (
+                bundle_config.pop("run_id", None) != run_id
+                or manifest.get("run_id") != run_id
+                or bundle_config != checkpoint["model_config"]
+            ):
+                raise ValueError(f"Checkpoint, config and manifest do not match in {bundle}.")
+
+        weight = float(member.get("weight", 1))
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError("Member weights must be finite and nonnegative.")
+        with checkpoint_path.open("rb") as checkpoint_file:
+            digest = hashlib.file_digest(checkpoint_file, "sha256").hexdigest()
+        checkpoints.append(checkpoint_path)
+        identities.append({"run_id": run_id, "sha256": digest, "weight": weight})
+
+    if len({member["run_id"] for member in identities}) != len(identities):
+        raise ValueError("Student benchmark members must have distinct run IDs.")
+    if not any(member["weight"] > 0 for member in identities):
+        raise ValueError("At least one student member must have positive weight.")
+    return checkpoints, {
+        "policy_id": policy_id,
+        "members": identities,
+        "discrete_member": discrete_member,
+        "evaluation_commit": get_git_commit_hash(),
+    }
 
 
 def resolve_scenarios(
@@ -226,8 +289,30 @@ def evaluate_single_scenario(task: dict[str, Any]) -> dict[str, Any]:
 
     building_meta_data = create_building_meta_data(env, input_dir)
     action_spec = env.action_spec()
-    policy_cls = _resolve_policy_class(policy_id)
-    policy = initialize_policy(policy_cls, building_meta_data, action_spec)
+    checkpoint_paths = task.get("student_checkpoints")
+    if checkpoint_paths:
+        from smart_buildings.baselines.transfer_policy import TransferPolicy
+
+        members = [
+            TransferPolicy(
+                building_meta_data, action_spec, checkpoint_path=Path(path), device_name="cpu"
+            )
+            for path in checkpoint_paths
+        ]
+        if policy_id == "ensemble":
+            from src.models.ensemble_wrapper import EnsembleWrapper
+
+            student_config = task["student_policy"]
+            policy = EnsembleWrapper(
+                members,
+                [member["weight"] for member in student_config["members"]],
+                discrete_member=student_config["discrete_member"],
+            )
+        else:
+            policy = members[0]
+    else:
+        policy_cls = _resolve_policy_class(policy_id)
+        policy = initialize_policy(policy_cls, building_meta_data, action_spec)
 
     tracker.reset()
     obs = tracker.last_obs
@@ -402,6 +487,7 @@ def write_shard_manifest(
     run_id: str,
     split_type: str,
     overwrite: bool = False,
+    student_policy: dict[str, Any] | None = None,
 ) -> Path:
     """Write Shard Manifest JSON beside the benchmark CSV."""
     manifest_path = shard_path.with_suffix(".json")
@@ -423,6 +509,8 @@ def write_shard_manifest(
         "policies": policies,
         "scenario_ids": scenario_ids,
     }
+    if student_policy is not None:
+        payload["student_policy"] = student_policy
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
@@ -495,11 +583,12 @@ def validate_benchmark_shards(
     run_id: str,
     split_type: str,
     total_shards: int,
-) -> None:
+) -> dict[str, Any] | None:
     """Validate benchmark shard metadata and scenario coverage before merge."""
     indices: list[int] = []
     all_rows: list[pd.DataFrame] = []
     seen_sessions: set[str] = set()
+    student_policies: list[dict[str, Any] | None] = []
     for shard_path in shard_paths:
         match = re.search(r"_s(\d+)of(\d+)\.csv$", shard_path.name)
         if not match:
@@ -520,6 +609,7 @@ def validate_benchmark_shards(
                 raise RuntimeError(f"Shard {shard_path.name} contains wrong split_type")
 
         manifest_path = shard_path.with_suffix(".json")
+        student_policy = None
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if manifest.get("run_id") != run_id:
@@ -536,6 +626,10 @@ def validate_benchmark_shards(
             if session_id in seen_sessions:
                 raise RuntimeError(f"Duplicate session_id in benchmark shards: {session_id}")
             seen_sessions.add(session_id)
+            student_policy = manifest.get("student_policy")
+        if "ensemble" in set(frame["policy_id"]) and student_policy is None:
+            raise RuntimeError(f"Ensemble shard is missing student configuration: {shard_path}")
+        student_policies.append(student_policy)
 
     combined = pd.concat(all_rows, ignore_index=True)
     expected_count = {"proxy_6": 6, "full_30": 30}.get(split_type)
@@ -560,6 +654,9 @@ def validate_benchmark_shards(
         raise RuntimeError(
             f"Shard indices must be exactly 0..{total_shards - 1}, got {sorted(indices)}"
         )
+    if any(config != student_policies[0] for config in student_policies):
+        raise RuntimeError("Benchmark shards used different student configurations or code versions.")
+    return student_policies[0]
 
 
 def summarize_and_verify(
@@ -654,6 +751,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=["v28_reactive", "v28_lookahead"],
         help="Policy IDs to evaluate.",
+    )
+    ap.add_argument(
+        "--student-config",
+        type=Path,
+        help="JSON member configuration for an explicit transfer or ensemble run.",
     )
     ap.add_argument(
         "--split",
@@ -752,12 +854,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MANIFEST_DIR,
         help="Directory for the merged run manifest (default: artifacts/manifests).",
     )
+    ap.add_argument(
+        "--eval-trees-dir",
+        type=Path,
+        default=DEFAULT_EVAL_TREES_DIR,
+        help="Base directory for per-scenario summaries (default: data/eval_trees).",
+    )
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    student_checkpoints = None
+    student_policy = None
+    if args.student_config is not None:
+        if args.merge_only or args.policies not in (["transfer"], ["ensemble"]):
+            parser.error("--student-config requires one transfer or ensemble policy when running.")
+        student_checkpoints, student_policy = load_student_config(
+            args.student_config, args.policies[0]
+        )
+    elif "ensemble" in args.policies and not args.merge_only:
+        parser.error("The ensemble policy requires --student-config.")
     timer = RunTimer()
     if args.merge_only and args.total_shards == 1:
         merge_shards_dir = args.shards_dir if args.shards_dir is not None else DEFAULT_SHARDS_DIR
@@ -789,7 +908,7 @@ def main(argv: list[str] | None = None) -> int:
         total_shards=args.total_shards,
         shards_dir=shards_dir,
     )
-    eval_tree_dir = DEFAULT_EVAL_TREES_DIR / args.run_id
+    eval_tree_dir = args.eval_trees_dir / args.run_id
 
     peak_ram_mb = 0.0
     if not args.merge_only:
@@ -821,6 +940,8 @@ def main(argv: list[str] | None = None) -> int:
                 "scenarios_dir": str(args.scenarios_dir),
                 "num_steps": num_steps,
                 "eval_tree_dir": str(eval_tree_dir),
+                "student_checkpoints": student_checkpoints,
+                "student_policy": student_policy,
             }
             for p_id in args.policies
             for (b_id, w_name) in shard_pairs
@@ -841,6 +962,7 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             split_type=args.split,
             overwrite=args.overwrite_shard,
+            student_policy=student_policy,
         )
         print(f"[Benchmark] Wrote shard CSV: {shard_path} ({len(rows)} rows)")
 
@@ -855,13 +977,18 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if not shard_frames:
         raise RuntimeError(f"No non-empty shard files found for run_id={args.run_id}")
-    validate_benchmark_shards(
+    student_policy = validate_benchmark_shards(
         shard_paths,
         run_id=args.run_id,
         split_type=args.split,
         total_shards=args.total_shards,
     )
     incoming_df = pd.concat(shard_frames, ignore_index=True)
+    if student_policy is not None:
+        if set(incoming_df["policy_id"]) != {student_policy["policy_id"]}:
+            raise RuntimeError("Shard policy IDs do not match their student configuration.")
+        if not incoming_df["total_steps"].eq(num_steps).all():
+            raise RuntimeError("Student benchmark shards were run with different episode lengths.")
     incoming_summary = summarize_and_verify(
         incoming_df, run_id=args.run_id, split_type=args.split
     )
@@ -915,6 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
         "workers": args.workers,
         "total_shards": args.total_shards,
     }
+    if student_policy is not None:
+        manifest_cfg["student_policy"] = student_policy
     if not args.merge_only:
         manifest_cfg.update({"session_id": session_id, "shard_index": args.shard_index})
     manifest_stats = {

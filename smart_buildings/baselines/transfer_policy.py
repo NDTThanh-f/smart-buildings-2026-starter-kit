@@ -170,6 +170,9 @@ class TransferPolicy:
         self,
         building_meta_data: Mapping[str, Any],
         action_spec: Any,
+        *,
+        checkpoint_path: Path | None = None,
+        device_name: str | None = None,
     ) -> None:
         """Set up whatever your policy needs, once per building.
 
@@ -180,15 +183,18 @@ class TransferPolicy:
                 tables here, not in ``get_action`` -- this runs once, that runs
                 8640 times.
             action_spec: The hybrid action spec for this building.
+            checkpoint_path: Explicit student checkpoint for this instance.
+            device_name: Explicit device for running the student.
         """
-        checkpoint_path = os.environ.get("SMART_BUILDINGS_STUDENT_CHECKPOINT")
+        if checkpoint_path is None:
+            checkpoint_path = os.environ.get("SMART_BUILDINGS_STUDENT_CHECKPOINT")
         self.policy = None
         self.student = None
         if checkpoint_path:
             self._load_student(
                 Path(checkpoint_path),
                 building_meta_data,
-                os.environ.get("SMART_BUILDINGS_STUDENT_DEVICE", "cpu"),
+                device_name or os.environ.get("SMART_BUILDINGS_STUDENT_DEVICE", "cpu"),
             )
         else:
             self.policy = ApexZeroRegretV28(building_meta_data, action_spec)
