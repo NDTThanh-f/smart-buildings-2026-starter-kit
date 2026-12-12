@@ -1,0 +1,120 @@
+{
+  "run_id": "tv1_single_eval_full_30_20261211attn",
+  "timestamp_utc": "2026-12-12T15:46:54.373530+00:00",
+  "owner": "tv1",
+  "task": "benchmark_full_30",
+  "round": 0,
+  "stage": "benchmark",
+  "arch": "transfer",
+  "status": "completed",
+  "git_commit_hash": "3c270f6",
+  "seed": 0,
+  "split": "val",
+  "audit_overlap_count": 6,
+  "building_ids": [
+    "building_train_1",
+    "building_train_2",
+    "building_train_4",
+    "building_train_5",
+    "building_train_7",
+    "building_train_8"
+  ],
+  "scenario_ids": [
+    "building_train_1/atlanta_2",
+    "building_train_1/denver_7",
+    "building_train_1/fairbanks_1",
+    "building_train_1/phoenix_5",
+    "building_train_1/singapore_8",
+    "building_train_2/atlanta_3",
+    "building_train_2/denver_8",
+    "building_train_2/fairbanks_2",
+    "building_train_2/phoenix_6",
+    "building_train_2/singapore_1",
+    "building_train_4/atlanta_5",
+    "building_train_4/denver_2",
+    "building_train_4/fairbanks_4",
+    "building_train_4/phoenix_8",
+    "building_train_4/singapore_3",
+    "building_train_5/atlanta_6",
+    "building_train_5/denver_3",
+    "building_train_5/fairbanks_5",
+    "building_train_5/phoenix_1",
+    "building_train_5/singapore_4",
+    "building_train_7/atlanta_8",
+    "building_train_7/denver_5",
+    "building_train_7/fairbanks_7",
+    "building_train_7/phoenix_3",
+    "building_train_7/singapore_6",
+    "building_train_8/atlanta_1",
+    "building_train_8/denver_6",
+    "building_train_8/fairbanks_8",
+    "building_train_8/phoenix_4",
+    "building_train_8/singapore_7"
+  ],
+  "total_episodes": 30,
+  "total_steps": 259200,
+  "feature_schema_version": "v1_kelvin_zscore_map",
+  "teacher_version": "transfer",
+  "model_version": "none",
+  "resume_from": null,
+  "compute": {
+    "quota_cycle": "cycle_2_d6_d10",
+    "accelerator": "CPU",
+    "gpu_name": "None",
+    "active_gpu_count": 0,
+    "max_cuda_mem_mb": 0.0,
+    "wall_time_minutes": 0.002,
+    "estimated_gpu_hours": 0.0
+  },
+  "metrics": {
+    "summary_by_policy": {
+      "transfer": {
+        "unique_scenarios": 30,
+        "mean": 0.030365,
+        "median": 0.021754,
+        "worst": 0.080874,
+        "nan_count": 0,
+        "avg_inference_ms_per_step": 107.3941,
+        "reference_baselines": {
+          "pid_water": 0.05414,
+          "pid": 0.06736,
+          "fixed_setpoint": 0.06592,
+          "bang_bang": 0.2252
+        }
+      }
+    },
+    "runtime_profile": {
+      "cpu_count": 4,
+      "num_workers": 4,
+      "peak_ram_mb": 0.0,
+      "nan_count": 0,
+      "avg_inference_ms_per_step": 107.3941
+    }
+  },
+  "config": {
+    "owner": "tv1",
+    "task": "benchmark_full_30",
+    "seed": 0,
+    "split": "val",
+    "quota_cycle": "cycle_2_d6_d10",
+    "device": "cpu",
+    "teacher_version": "transfer",
+    "model_version": "none",
+    "split_type": "full_30",
+    "steps_per_episode": 8640,
+    "workers": 4,
+    "total_shards": 5,
+    "student_policy": {
+      "policy_id": "transfer",
+      "members": [
+        {
+          "run_id": "tv1_attention_v2_dagger_20261210a_r1",
+          "sha256": "a341702a73649075cdad205295e47c93237fe798f7dc8dec6a7f91017590a7be",
+          "weight": 1.0
+        }
+      ],
+      "discrete_member": 0,
+      "evaluation_commit": "3c270f6"
+    }
+  }
+}
