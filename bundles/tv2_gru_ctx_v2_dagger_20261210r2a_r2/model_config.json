@@ -1,0 +1,8 @@
+{
+  "run_id": "tv2_gru_ctx_v2_dagger_20261210r2a_r2",
+  "arch_type": "gru_ctx",
+  "hidden_dim": 256,
+  "num_layers": 3,
+  "num_heads": 4,
+  "dropout": 0.1
+}
