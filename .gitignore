@@ -48,3 +48,4 @@ smart_buildings/test_scenarios/
 *.pt
 !/artifacts/results/
 !/artifacts/results/.gitkeep
+/bundles/

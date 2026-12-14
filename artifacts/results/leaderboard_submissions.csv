@@ -1,6 +1,14 @@
-submission_id,run_id,proxy_score_6,val_score_30,public_lb_score
-sub01,pid_water_smoke_20261130_2226,,,0.07414
-sub02,,,,0.00989
-sub03,,,,0.01006
-sub03-2,,,,0.00990
-sub04,,,,0.00990
+submission_id,policy,run_id,proxy_score_6,val_score_30,public_lb_score,execution_status
+sub01,PIDWater,pid_water_smoke_20261130_2226,,,0.07414,
+sub02,V28 Reactive,tv2_proxy6_teachers_v1,0.012792,,0.00989,
+sub03,V28 Lookahead,,,,0.01006,
+sub03-2,V28 Lookahead,,,,0.00990,
+sub04,Multi-Teacher Oracle,,,,0.00990,
+sub04-2,Multi-Teacher Oracle,tv2_proxy6_teachers_v1,0.012792,0.006873,0.00989,
+sub05-1,Attention PE seed 17 (BC),tv1_attnpe_h128_l2_s17,0.084431,,0.05515,
+sub05-1,Attention PE + ctx seed 17 (BC),tv1_attnpectx_h128_l2_s17,0.053482,,0.06928,
+sub05-1,Attention seed 42 (BC),tv1_attn_h128_l2_s42,0.042200,,0.05232,
+sub05-2,GRU-ctx seed 42 (BC),tv2_gru_ctx_h256_l3_b256_lr0p0003_d0p1_pw0p1_s42,0.031666,,0.03115,
+sub06-1,Attention seed 42 (DAgger R1),tv1_attention_v2_dagger_20261210a_r1,0.022863,0.030365,0.02728,
+sub07-1,Ensemble 80/20 blend,tv1_ensemble_eval_proxy_6_gru_r2_80_20_a,0.020931,,,timeout
+sub07-1,Ensemble 90/10 blend,tv1_ensemble_eval_full_30_gru_v2_90_10_full30,0.020944,0.026096,,timeout
