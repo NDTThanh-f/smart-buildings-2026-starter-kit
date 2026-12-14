@@ -10,20 +10,22 @@ from pathlib import Path
 from typing import Any
 
 
-LEADERBOARD_COLUMNS = (
+LEGACY_COLUMNS = (
     "submission_id",
     "run_id",
     "proxy_score_6",
     "val_score_30",
     "public_lb_score",
 )
+POLICY_COLUMNS = ("submission_id", "policy", *LEGACY_COLUMNS[1:])
+LEADERBOARD_COLUMNS = (*POLICY_COLUMNS, "execution_status")
 
 
 def upsert_leaderboard(
     csv_path: str | Path,
     submission: dict[str, Any],
 ) -> list[dict[str, str]]:
-    """Upsert by submission_id without duplicates or conflicting silent overwrites."""
+    """Upsert a policy within a notebook without silently overwriting results."""
     path = Path(csv_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -32,36 +34,55 @@ def upsert_leaderboard(
         if path.stat().st_size:
             with path.open("r", encoding="utf-8", newline="") as f:
                 reader = csv.DictReader(f)
-                if reader.fieldnames != list(LEADERBOARD_COLUMNS):
+                if tuple(reader.fieldnames or ()) not in (LEGACY_COLUMNS, POLICY_COLUMNS, LEADERBOARD_COLUMNS):
                     raise ValueError(
                         f"[Leaderboard] Invalid header in '{path}'. "
                         f"Expected {list(LEADERBOARD_COLUMNS)}."
                     )
-                rows = [dict(row) for row in reader]
+                rows = [{"policy": "", "execution_status": "", **row} for row in reader]
 
     normalized = {
         column: "" if submission.get(column) is None else str(submission.get(column, ""))
         for column in LEADERBOARD_COLUMNS
     }
     submission_id = normalized["submission_id"].strip()
+    policy = normalized["policy"].strip()
     run_id = normalized["run_id"].strip()
-    if not submission_id or not run_id:
-        raise ValueError("[Leaderboard] submission_id and run_id are required.")
+    if not submission_id or not (run_id or policy):
+        raise ValueError("[Leaderboard] submission_id and either run_id or policy are required.")
 
-    matches = [row for row in rows if row["submission_id"].strip() == submission_id]
+    same_notebook = [row for row in rows if row["submission_id"].strip() == submission_id]
+    matches = [row for row in same_notebook if policy and row["policy"].strip() == policy]
+    if not matches and run_id:
+        matches = [
+            row for row in same_notebook
+            if row["run_id"].strip() == run_id and (not policy or not row["policy"].strip())
+        ]
+    if not matches and not policy:
+        matches = [row for row in same_notebook if not row["policy"].strip()]
+    if len(matches) > 1:
+        raise ValueError(f"[Leaderboard] Ambiguous rows for submission_id '{submission_id}'.")
     if matches:
         existing = matches[0]
-        if any(existing[column] != normalized[column] for column in LEADERBOARD_COLUMNS):
+        metadata_columns = ("policy", "run_id", "execution_status")
+        proposed = {
+            **normalized,
+            **{column: normalized[column] or existing[column] for column in metadata_columns},
+        }
+        if any(
+            existing[column] != proposed[column]
+            for column in LEADERBOARD_COLUMNS
+            if column not in metadata_columns or existing[column]
+        ):
             raise ValueError(
                 f"[Leaderboard] Conflicting rows for submission_id '{submission_id}'. "
-                f"Existing={existing}, proposed={normalized}"
+                f"Existing={existing}, proposed={proposed}"
             )
-        deduplicated = [row for row in rows if row["submission_id"].strip() != submission_id]
-        deduplicated.append(normalized)
+        rows[rows.index(existing)] = proposed
     else:
-        deduplicated = [*rows, normalized]
+        rows.append(normalized)
 
-    deduplicated.sort(key=lambda row: row["submission_id"])
+    rows.sort(key=lambda row: row["submission_id"])
 
     temporary_path: Path | None = None
     try:
@@ -77,7 +98,7 @@ def upsert_leaderboard(
             temporary_path = Path(f.name)
             writer = csv.DictWriter(f, fieldnames=LEADERBOARD_COLUMNS, lineterminator="\n")
             writer.writeheader()
-            writer.writerows(deduplicated)
+            writer.writerows(rows)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temporary_path, path)
@@ -85,27 +106,31 @@ def upsert_leaderboard(
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
 
-    return deduplicated
+    return rows
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Safely update one Kaggle leaderboard row.")
     parser.add_argument("--csv", default="artifacts/results/leaderboard_submissions.csv")
     parser.add_argument("--submission-id", required=True)
-    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--run-id", default="")
+    parser.add_argument("--policy", default="", help="Policy name shown in the report.")
     parser.add_argument("--proxy-score-6", default="")
     parser.add_argument("--val-score-30", default="")
     parser.add_argument("--public-lb-score", default="")
+    parser.add_argument("--execution-status", default="")
     args = parser.parse_args(argv)
 
     upsert_leaderboard(
         args.csv,
         {
             "submission_id": args.submission_id,
+            "policy": args.policy,
             "run_id": args.run_id,
             "proxy_score_6": args.proxy_score_6,
             "val_score_30": args.val_score_30,
             "public_lb_score": args.public_lb_score,
+            "execution_status": args.execution_status,
         },
     )
     return 0
