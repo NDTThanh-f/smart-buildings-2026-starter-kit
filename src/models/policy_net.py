@@ -132,14 +132,20 @@ class StudentPolicyNet(nn.Module):
         x_ahu: torch.Tensor,
         x_plant: torch.Tensor,
         mask: torch.Tensor,
+        ahu_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
+        """Supply a [B,N_ahu] mask for padded batches. Otherwise all AHUs are real."""
         x_zone, x_ahu, x_plant, mask = _validate_inputs(x_zone, x_ahu, x_plant, mask)
         batch, _, zones, _ = x_zone.shape
         ahus = x_ahu.shape[2]
         time_valid = mask.any(dim=-1)
         zone_valid = mask
-        ahu_present = x_ahu.abs().sum(dim=(1, 3)) > 0
-        ahu_valid = time_valid.unsqueeze(-1) & ahu_present.unsqueeze(1)
+        if ahu_mask is None:
+            ahu_valid = time_valid.unsqueeze(-1).expand(-1, -1, ahus)
+        else:
+            if ahu_mask.shape != (batch, ahus) or ahu_mask.dtype != torch.bool:
+                raise ValueError("ahu_mask must be boolean with shape [B,N_ahu].")
+            ahu_valid = time_valid.unsqueeze(-1) & ahu_mask.unsqueeze(1)
         plant_valid = time_valid.unsqueeze(-1)
 
         zone_tokens = self.zone_encoder(x_zone) + self.entity_type_embedding[0]

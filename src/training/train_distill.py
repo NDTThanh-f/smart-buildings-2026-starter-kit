@@ -315,9 +315,23 @@ def _encode_episode(
     ahu_actions = np.zeros((steps, len(graph.ahu_ids), 3), dtype=np.float32)
     plant_actions = np.zeros((steps, 3), dtype=np.float32)
     plant_action_mask = np.zeros((steps, 3), dtype=np.bool_)
-    discrete_targets = np.zeros((steps, len(graph.ahu_ids) + 1), dtype=np.float32)
+    ahu_count = len(graph.ahu_ids)
+    if graph.n_discrete_action not in (ahu_count, ahu_count + 1):
+        raise ValueError(
+            f"Episode {scenario_id} must have one discrete action per AHU "
+            "and at most one pump action."
+        )
+    # Reserve the final column even when the building has no pump command.
+    discrete_targets = np.zeros((steps, ahu_count + 1), dtype=np.float32)
     discrete_action_mask = np.zeros_like(discrete_targets, dtype=np.bool_)
+    discrete_targets[:, : graph.n_discrete_action] = discrete_actions
+    discrete_action_mask[:, : graph.n_discrete_action] = True
 
+    if len(graph.pressure_indices) not in (ahu_count, ahu_count + 1):
+        raise ValueError(
+            f"Episode {scenario_id} must have one pressure action per AHU "
+            "and at most one plant pressure action."
+        )
     if len(graph.water_indices) > 2:
         raise ValueError(
             f"Episode {scenario_id} has more than two water actions; "
@@ -335,7 +349,7 @@ def _encode_episode(
         zone_actions[step] = continuous_actions[step, graph.zone_action_indices]
         ahu_actions[step, :, 0] = continuous_actions[step, graph.temp_indices]
         ahu_actions[step, :, 1] = continuous_actions[
-            step, graph.pressure_indices[: len(graph.ahu_ids)]
+            step, graph.pressure_indices[:ahu_count]
         ]
         ahu_actions[step, :, 2] = continuous_actions[step, graph.recirculation_indices]
         water_count = len(graph.water_indices)
@@ -343,22 +357,11 @@ def _encode_episode(
             step, graph.water_indices
         ]
         plant_action_mask[step, :water_count] = True
-        if len(graph.pressure_indices) > len(graph.ahu_ids):
+        if len(graph.pressure_indices) > ahu_count:
             plant_actions[step, 2] = continuous_actions[
                 step, graph.pressure_indices[-1]
             ]
             plant_action_mask[step, 2] = True
-
-        ahu_count = len(graph.ahu_ids)
-        if graph.n_discrete_action < ahu_count:
-            raise ValueError(
-                f"Episode {scenario_id} has fewer discrete actions than AHUs."
-            )
-        discrete_targets[step, :ahu_count] = discrete_actions[step, :ahu_count]
-        discrete_action_mask[step, :ahu_count] = True
-        if graph.n_discrete_action > ahu_count:
-            discrete_targets[step, ahu_count] = discrete_actions[step, ahu_count]
-            discrete_action_mask[step, ahu_count] = True
 
     return EpisodeFeatures(
         scenario_id=scenario_id,
@@ -533,6 +536,7 @@ def _assemble_batch(
         (batch_size, window_size, 1, len(PLANT_FEATURE_NAMES)), np.float32
     )
     mask = np.zeros((batch_size, window_size, max_zones), dtype=np.bool_)
+    ahu_mask = np.zeros((batch_size, max_ahus), dtype=np.bool_)
     target_zone = np.zeros((batch_size, max_zones, 2), dtype=np.float32)
     target_ahu = np.zeros((batch_size, max_ahus, 3), dtype=np.float32)
     target_plant = np.zeros((batch_size, 3), dtype=np.float32)
@@ -576,15 +580,19 @@ def _assemble_batch(
         x_ahu[batch_index, output_start:, :ahu_count] = ahu_window
         x_plant[batch_index, output_start:] = plant_window
         mask[batch_index, output_start:, :zone_count] = True
+        ahu_mask[batch_index, :ahu_count] = True
 
         target_zone[batch_index, :zone_count] = episode.zone_actions[step]
         target_ahu[batch_index, :ahu_count] = episode.ahu_actions[step]
         target_plant[batch_index] = episode.plant_actions[step]
         target_plant_mask[batch_index] = episode.plant_action_mask[step]
-        target_discrete[batch_index, : ahu_count + 1] = episode.discrete_actions[step]
-        target_discrete_mask[batch_index, : ahu_count + 1] = (
-            episode.discrete_action_mask[step]
-        )
+        # Match the model layout: real AHUs, AHU padding, then the pump.
+        labels = episode.discrete_actions[step]
+        label_mask = episode.discrete_action_mask[step]
+        target_discrete[batch_index, :ahu_count] = labels[:ahu_count]
+        target_discrete_mask[batch_index, :ahu_count] = label_mask[:ahu_count]
+        target_discrete[batch_index, -1] = labels[-1]
+        target_discrete_mask[batch_index, -1] = label_mask[-1]
 
         if step + 1 < episode.steps:
             if isinstance(episode, _NormalizedEpisode):
@@ -603,6 +611,7 @@ def _assemble_batch(
         "x_ahu": torch.from_numpy(x_ahu),
         "x_plant": torch.from_numpy(x_plant),
         "mask": torch.from_numpy(mask),
+        "ahu_mask": torch.from_numpy(ahu_mask),
         "target_zone": torch.from_numpy(target_zone),
         "target_ahu": torch.from_numpy(target_ahu),
         "target_plant": torch.from_numpy(target_plant),
@@ -630,7 +639,7 @@ def compute_loss(
     plant_pred = cont_pred[:, ahu_start + ahu_count * 3 :]
 
     zone_mask = batch["mask"][:, -1]
-    ahu_mask = batch["target_discrete_mask"][:, :ahu_count]
+    ahu_mask = batch["ahu_mask"]
     zone_loss = _masked_smooth_l1(zone_pred, batch["target_zone"], zone_mask)
     ahu_loss = _masked_smooth_l1(ahu_pred, batch["target_ahu"], ahu_mask)
     plant_loss = _masked_smooth_l1(
@@ -1389,7 +1398,13 @@ def _masked_smooth_l1(
 
 
 def _model_inputs(batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
-    return batch["x_zone"], batch["x_ahu"], batch["x_plant"], batch["mask"]
+    return (
+        batch["x_zone"],
+        batch["x_ahu"],
+        batch["x_plant"],
+        batch["mask"],
+        batch["ahu_mask"],
+    )
 
 
 def _move_batch(

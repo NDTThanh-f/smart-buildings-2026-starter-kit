@@ -18,7 +18,9 @@ from src.training.train_distill import (
     EpisodeFeatures,
     _BatchCollator,
     _checkpoint_payload,
+    _encode_episode,
     _load_checkpoint,
+    _model_inputs,
     _pre_normalize_episodes,
     _split_episodes,
     _student_model_config,
@@ -144,20 +146,109 @@ def _episode(scenario_id: str, building_id: str):
     }
 
 
-def _feature_episode(scenario_id: str) -> EpisodeFeatures:
+def _feature_episode(scenario_id: str, ahu_count: int = 1) -> EpisodeFeatures:
     return EpisodeFeatures(
         scenario_id=scenario_id,
         building_id=scenario_id.split("/", 1)[0],
         x_zone=np.zeros((1, 1, len(ZONE_FEATURE_NAMES)), dtype=np.float32),
-        x_ahu=np.zeros((1, 1, len(AHU_FEATURE_NAMES)), dtype=np.float32),
-        x_plant=np.zeros((1, len(PLANT_FEATURE_NAMES)), dtype=np.float32),
+        x_ahu=np.zeros((1, ahu_count, len(AHU_FEATURE_NAMES)), dtype=np.float32),
+        x_plant=np.zeros((1, 1, len(PLANT_FEATURE_NAMES)), dtype=np.float32),
         zone_actions=np.zeros((1, 1, 2), dtype=np.float32),
-        ahu_actions=np.zeros((1, 1, 3), dtype=np.float32),
+        ahu_actions=np.zeros((1, ahu_count, 3), dtype=np.float32),
         plant_actions=np.zeros((1, 3), dtype=np.float32),
         plant_action_mask=np.ones((1, 3), dtype=np.bool_),
-        discrete_actions=np.zeros((1, 2), dtype=np.float32),
-        discrete_action_mask=np.ones((1, 2), dtype=np.bool_),
+        discrete_actions=np.zeros((1, ahu_count + 1), dtype=np.float32),
+        discrete_action_mask=np.ones((1, ahu_count + 1), dtype=np.bool_),
     )
+
+
+def test_episode_reserves_missing_pump_and_rejects_extra_discrete_commands():
+    episode = _episode("a/weather", "a")
+    metadata = episode.pop("parser_metadata")
+    metadata["n_discrete_action"] = 1
+    episode["discrete_actions"] = np.ones((2, 1), dtype=np.int32)
+    encoded = _encode_episode(metadata=metadata, **episode)
+    np.testing.assert_array_equal(encoded.discrete_actions, [[1, 0], [1, 0]])
+    np.testing.assert_array_equal(
+        encoded.discrete_action_mask, [[True, False], [True, False]]
+    )
+
+    metadata["n_discrete_action"] = 3
+    episode["discrete_actions"] = np.zeros((2, 3), dtype=np.int32)
+    with pytest.raises(ValueError, match="at most one pump"):
+        _encode_episode(metadata=metadata, **episode)
+
+
+def test_episode_rejects_extra_plant_pressure_instead_of_dropping_a_command():
+    episode = _episode("a/weather", "a")
+    metadata = episode.pop("parser_metadata")
+    metadata["pressure_indices"].append(8)
+    metadata["n_continuous_action"] = 9
+    episode["continuous_actions"] = np.zeros((2, 9), dtype=np.float32)
+    with pytest.raises(ValueError, match="at most one plant pressure"):
+        _encode_episode(metadata=metadata, **episode)
+
+
+def test_mixed_ahu_batch_aligns_pump_and_excludes_padding_from_both_losses():
+    small = _feature_episode("small/weather", ahu_count=5)
+    large = _feature_episode("large/weather", ahu_count=7)
+    small.discrete_actions[0] = [1, 0, 1, 0, 1, 1]
+    large.discrete_action_mask[0, -1] = False
+    episodes = [small, large]
+    stats = compute_normalization(episodes)
+    batch = collate_batch([(small, 0), (large, 0)], window_size=2, norm_stats=stats)
+    normalized = _pre_normalize_episodes(episodes, stats)
+    optimized = _BatchCollator(2)([(ep, 0) for ep in normalized])
+    for name in batch:
+        torch.testing.assert_close(batch[name], optimized[name])
+
+    assert batch["ahu_mask"].tolist() == [[True] * 5 + [False] * 2, [True] * 7]
+    assert batch["target_discrete"][0].tolist() == [1, 0, 1, 0, 1, 0, 0, 1]
+    assert batch["target_discrete_mask"].tolist() == [
+        [True] * 5 + [False, False, True],
+        [True] * 7 + [False],
+    ]
+
+    # Missing a fan label must not suppress that AHU's continuous targets.
+    batch["target_discrete_mask"][0, 0] = False
+    continuous = torch.full((2, 2 + 7 * 3 + 3), 0.5, requires_grad=True)
+    logits = torch.zeros(2, 8, requires_grad=True)
+    loss, _ = compute_loss((continuous, logits), batch, physics_weight=0.0)
+    loss.backward()
+    ahu_grad = continuous.grad[:, 2:-3].reshape(2, 7, 3)
+    expected_grad_mask = batch["ahu_mask"].unsqueeze(-1).expand_as(ahu_grad)
+    assert torch.equal(ahu_grad.ne(0), expected_grad_mask)
+    assert torch.equal(logits.grad.ne(0), batch["target_discrete_mask"])
+    assert logits.grad[0, -1] < 0
+
+
+@pytest.mark.parametrize(
+    "arch_type",
+    [
+        "attention", "attention_pe", "attention_pe_ctx",
+        "gru", "gru_ctx", "mlp", "mlp_ctx",
+    ],
+)
+def test_real_zero_ahus_match_unpadded_inference_in_mixed_batch(arch_type):
+    small = _feature_episode("small/weather", ahu_count=5)
+    large = _feature_episode("large/weather", ahu_count=7)
+    stats = compute_normalization([small, large])
+    batch = collate_batch([(small, 0), (large, 0)], window_size=2, norm_stats=stats)
+    single = collate_batch([(small, 0)], window_size=2, norm_stats=stats)
+    # All real AHUs normalize to zero. Only padded slots have nonzero features.
+    batch["x_ahu"][0, :, 5:] = 123.0
+    model = StudentPolicyNet(
+        arch_type=arch_type, hidden_dim=16, num_layers=1, num_heads=2, dropout=0.0
+    ).eval()
+    with torch.no_grad():
+        cont, logits = model(*_model_inputs(batch))
+        expected_cont, expected_logits = model(
+            single["x_zone"], single["x_ahu"], single["x_plant"], single["mask"]
+        )
+    torch.testing.assert_close(cont[0, : 2 + 5 * 3], expected_cont[0, :-3])
+    torch.testing.assert_close(cont[0, -3:], expected_cont[0, -3:])
+    torch.testing.assert_close(logits[0, :5], expected_logits[0, :-1])
+    torch.testing.assert_close(logits[0, -1], expected_logits[0, -1])
 
 
 def test_dagger_archive_separates_executed_action_history_from_labels(tmp_path):
@@ -256,7 +347,7 @@ def test_rollout_archive_to_masked_distillation_batch(tmp_path):
         arch_type="gru", hidden_dim=32, num_layers=1, num_heads=4, dropout=0.0
     )
 
-    outputs = model(batch["x_zone"], batch["x_ahu"], batch["x_plant"], batch["mask"])
+    outputs = model(*_model_inputs(batch))
     loss, parts = compute_loss(outputs, batch, physics_weight=0.1)
     loss.backward()
 
